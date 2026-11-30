@@ -1,0 +1,10 @@
+{$DOMAIN} {
+	request_body {
+		max_size 30MB
+	}
+	reverse_proxy messenger:8000 {
+		# не доверяем адресам, которые прислал клиент
+		header_up X-Forwarded-For {remote_host}
+		flush_interval -1
+	}
+}

@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Messenger</title>
   <link rel="stylesheet" href="/style.css">
-  <script>document.documentElement.dataset.theme = localStorage.getItem('theme') || 'light';</script>
+  <script src="/theme.js"></script>
 </head>
 <body>
   <!-- Тексты подставляются из static/locales/<язык>.json по атрибутам data-i18n* -->
@@ -17,10 +17,23 @@
       <input id="auth-username" data-i18n-placeholder="auth.username" autocomplete="username" required>
       <input id="auth-display" data-i18n-placeholder="auth.display_name" class="hidden">
       <input id="auth-password" type="password" data-i18n-placeholder="auth.password" autocomplete="current-password" required>
+      <input id="auth-code" data-i18n-placeholder="auth.code" inputmode="numeric" autocomplete="one-time-code" class="hidden">
+      <input id="auth-invite" data-i18n-placeholder="auth.invite" autocomplete="off" class="hidden">
       <div id="auth-error" class="error"></div>
       <button type="submit" id="auth-submit" data-i18n="auth.login">Log in</button>
       <a href="#" id="auth-toggle" data-i18n="auth.to_register">Sign up</a>
       <select id="auth-lang" class="lang-select" aria-label="Language"></select>
+    </form>
+  </section>
+
+  <!-- Код-пароль -->
+  <section id="lock" class="auth hidden">
+    <form id="lock-form" class="auth-card">
+      <h1>🔒</h1>
+      <input id="lock-code" type="password" data-i18n-placeholder="lock.enter" autocomplete="off" required>
+      <div id="lock-error" class="error"></div>
+      <button type="submit" data-i18n="lock.unlock">Unlock</button>
+      <a href="#" id="lock-logout" data-i18n="settings.logout">Log out</a>
     </form>
   </section>
 
@@ -92,6 +105,7 @@
             <button id="rec-cancel" class="secondary" data-i18n="common.cancel">Cancel</button>
             <button id="rec-send" data-i18n="common.send">Send</button>
           </div>
+          <div id="chat-banner" class="chat-banner hidden"></div>
           <form id="composer" class="composer">
             <button type="button" id="attach" class="round secondary" data-i18n-title="composer.attach">📎</button>
             <input type="file" id="file-input" multiple hidden>
@@ -120,6 +134,7 @@
   <div id="drop-overlay" class="drop-overlay hidden" data-i18n="composer.drop">Drop files to send</div>
   <div id="toast" class="toast hidden"></div>
 
+  <script src="/secret.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

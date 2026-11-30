@@ -14,6 +14,7 @@ def setup(api):
         emoji      TEXT NOT NULL,
         PRIMARY KEY (message_id, user_id, emoji))""")
     api.client_script("reactions.js")
+    api.client_style("reactions.css")
     api.add_translations({
         "en": {"reactions.action": "😊 React", "reactions.unknown": "Unknown reaction"},
         "ru": {"reactions.action": "😊 Реакция", "reactions.unknown": "Такой реакции нет"},
@@ -25,7 +26,7 @@ def setup(api):
         emoji = req.body.get("emoji")
         if emoji not in EMOJIS:
             raise api.error(400, "reactions.unknown")
-        msg = api.db.one("SELECT chat_id FROM messages WHERE id = ? AND deleted = 0", (message_id,))
+        msg = api.db.one("SELECT chat_id FROM messages WHERE id = ?", (message_id,))
         if not msg or not api.is_member(msg["chat_id"], req.user["id"]):
             raise api.error(404, "err.message_not_found")
         key = (message_id, req.user["id"], emoji)

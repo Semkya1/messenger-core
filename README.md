@@ -23,10 +23,15 @@ a private (incognito) window.
 ## Features
 
 **Account and profile**
-- sign up and log in (passwords are stored as scrypt hashes)
-- profile: photo, name, @username, bio; password change (logs out other devices)
-- "online" and "last seen at 12:30"
+- profile: photo, name, @username, bio; "online" and "last seen at 12:30"
 - dark theme, browser notifications, language switcher
+
+**Security and privacy** (details and limits: [SECURITY.md](SECURITY.md))
+- **secret chats** with end-to-end encryption and self-destructing messages
+- two-factor authentication with recovery codes, passcode lock
+- active sessions with remote termination, new login alerts, security log
+- privacy settings, blocking, auto-delete timers, account deletion
+- brute-force protection, access-controlled files, photo location removal
 
 **Chats**
 - private chats, groups, Saved Messages (notes to yourself)
@@ -111,7 +116,13 @@ name is the `app.name` key in `static/locales/*.json`.
 | Variable | Default | What it does |
 |---|---|---|
 | `PORT` | `8000` | port |
-| `HOST` | `0.0.0.0` | bind address; by default the server is reachable on your local network |
+| `HOST` | `127.0.0.1` | bind address; by default only this computer can connect |
+| `TLS_CERT`, `TLS_KEY` | | certificate and key for built-in HTTPS |
+| `TRUST_PROXY` | `0` | `1` if behind your own HTTPS proxy |
+| `ALLOWED_HOSTS` | any | allowed site names, comma-separated |
+| `REGISTRATION` | `open` | `open`, `invite` (with `INVITE_CODE`) or `closed` |
+| `USER_QUOTA_MB` | `1024` | file storage per user |
+| `SESSION_DAYS` | `180` | session ends after this many idle days |
 | `DATA_DIR` | `./data` | folder for the database and uploaded files |
 | `MAX_UPLOAD_MB` | `25` | maximum file size |
 | `DEFAULT_LANG` | `en` | default language |
@@ -120,26 +131,36 @@ name is the `app.name` key in `static/locales/*.json`.
 
 ```
 server.py            entry point
-core/app.py          core: users, profiles, chats, messages, files, HTTP API, real time (SSE)
+manage.py            administration: passwords, bans, backups
+core/app.py          core: users, chats, messages, files, access rules
+core/http.py         HTTP server, cookies, CSRF, headers, limits, TLS, real time (SSE)
+core/auth.py         login, sessions, 2FA, passcode, privacy
+core/routes.py       chats and messages API
+core/secret.py       secret chats (server side)
+core/security.py     passwords, TOTP, rate limits, file checks
 core/plugins.py      plugin system (PluginAPI)
 core/i18n.py         translations
 core/db.py           SQLite and automatic migrations
 core/events.py       event delivery to online clients
 static/              web client (HTML/CSS/JS, no build step)
+static/secret.js     end-to-end encryption (WebCrypto)
 static/locales/      translations, one JSON file per language
 plugins/             features
+tests/               security tests: python -m unittest discover -s tests -t .
 data/                database and files (created automatically, not tracked by git)
 ```
 
-## Before going live
+## Going live
 
-- **HTTPS is required**: without it browsers block the microphone, and passwords travel in
-  plain text. Put Caddy or nginx in front of the server.
-- Add rate limiting at the proxy level.
-- Back up the `data/` folder.
-- For heavy load: PostgreSQL instead of SQLite and Redis for event delivery.
-- Not included yet: calls (WebRTC), mobile push notifications (Web Push or FCM), end-to-end
-  encryption, mobile apps. All of these can be built on top of the current API.
+```bash
+DOMAIN=chat.example.com docker compose up -d
+```
+
+This starts the server behind Caddy, which obtains an HTTPS certificate by itself. Then follow the administrator
+checklist in [SECURITY.md](SECURITY.md) and read the limits there: ordinary chats are not end-to-end encrypted, and
+the project has not been independently audited.
+
+Not included yet: calls (WebRTC), mobile push notifications, mobile apps.
 
 ## License
 

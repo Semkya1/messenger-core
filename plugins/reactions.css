@@ -1,0 +1,8 @@
+.reactions { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
+.reaction { background: rgba(51,144,236,.12); color: #2b7bd0; padding: 1px 8px; border-radius: 12px; font-size: 13px; }
+.reaction:hover { background: rgba(51,144,236,.22); }
+.reaction.mine { background: #3390ec; color: #fff; }
+.reaction-picker { position: fixed; display: flex; gap: 2px; background: #fff; padding: 4px; border-radius: 20px;
+                   box-shadow: 0 4px 16px rgba(0,0,0,.18); z-index: 30; }
+.reaction-picker button { background: none; font-size: 20px; padding: 2px 6px; border-radius: 50%; }
+.reaction-picker button:hover { background: #f0f2f5; }

@@ -1,168 +1,241 @@
-"""Ядро мессенджера: пользователи, профили, чаты, сообщения, файлы, HTTP API и realtime.
+"""Ядро мессенджера: пользователи, чаты, сообщения, файлы и правила доступа.
 
-Работает только на стандартной библиотеке Python — ничего устанавливать не нужно.
+HTTP-сервер — core/http.py, вход и сессии — core/auth.py, секретные чаты — core/secret.py,
+маршруты чатов и сообщений — core/routes.py. Только стандартная библиотека Python.
 """
-import hashlib
-import hmac
 import json
-import mimetypes
 import os
-import queue
 import re
 import secrets
+import sqlite3
+import threading
 import time
 import traceback
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, quote, unquote, urlparse
 
-from . import i18n
+from . import i18n, security
 from .db import DB
+from .errors import HttpError  # noqa: F401  (его импортируют плагины)
 from .events import Hub
-from .plugins import PluginError, PluginManager
+from .plugins import PluginManager
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STATIC_DIR = os.path.join(BASE_DIR, "static")
 PLUGINS_DIR = os.path.join(BASE_DIR, "plugins")
 
-USERNAME_RE = re.compile(r"^[A-Za-z0-9_]{3,32}$")
-TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{10,64}$")
-IMAGE_MIME = re.compile(r"^image/(png|jpeg|gif|webp)$")
-VIDEO_MIME = re.compile(r"^video/(mp4|webm|ogg|quicktime)$")
-INLINE_MIME = re.compile(r"^(image/(png|jpeg|gif|webp)|audio/[\w.+-]+|video/(mp4|webm|ogg|quicktime))$")
+IMAGE_MIME = re.compile(r"image/(png|jpeg|gif|webp)")
+VIDEO_MIME = re.compile(r"video/(mp4|webm|ogg|quicktime)")
 MAX_TEXT = 4000
-MAX_JSON = 1_000_000
 MAX_UPLOAD = int(os.environ.get("MAX_UPLOAD_MB", "25")) * 1024 * 1024
-
-CONTENT_TYPES = {
-    ".html": "text/html; charset=utf-8",
-    ".js": "application/javascript; charset=utf-8",
-    ".css": "text/css; charset=utf-8",
-    ".svg": "image/svg+xml",
-    ".png": "image/png",
-    ".ico": "image/x-icon",
-    ".json": "application/json; charset=utf-8",
+USER_QUOTA = int(os.environ.get("USER_QUOTA_MB", "1024")) * 1024 * 1024
+MAX_GROUP = 500
+TTL_CHOICES = (0, 86400, 604800, 2592000)                        # обычные чаты: выкл, день, неделя, месяц
+PRIVACY = {                                                      # ключ -> (варианты, по умолчанию)
+    "last_seen": (("everyone", "contacts", "nobody"), "everyone"),
+    "photo": (("everyone", "contacts", "nobody"), "everyone"),
+    "groups": (("everyone", "contacts", "nobody"), "everyone"),
+    "messages": (("everyone", "contacts"), "everyone"),
 }
-
-
-class HttpError(Exception):
-    """Ошибка для клиента. `key` — ключ перевода (err.*) или готовый текст."""
-
-    def __init__(self, status, key, **params):
-        super().__init__(key)
-        self.status = status
-        self.key = key
-        self.params = params
-
-    @property
-    def message(self):
-        return i18n.t(self.key, **self.params)
-
-
-class Request:
-    def __init__(self, method, path, query, body, user, params, headers, raw=None, token=None):
-        self.method = method
-        self.path = path
-        self.query = query
-        self.body = body          # dict из JSON
-        self.raw = raw            # bytes (для эндпоинтов с raw=True, например загрузки файлов)
-        self.user = user
-        self.params = params
-        self.headers = headers
-        self.token = token
+SERVICE_BOT = "messenger_service"
+RESERVED = {SERVICE_BOT, "admin", "administrator", "support", "security", "system", "moderator", "telegram"}
 
 
 class Messenger:
     """Вся бизнес-логика. Плагины обращаются к ней через PluginAPI."""
 
-    def __init__(self, db_path, upload_dir):
-        self.upload_dir = upload_dir
-        os.makedirs(upload_dir, exist_ok=True)
-        self.db = DB(db_path)
+    def __init__(self, data_dir):
+        os.makedirs(data_dir, mode=0o700, exist_ok=True)
+        self.data_dir = data_dir
+        self.upload_dir = os.path.join(data_dir, "uploads")
+        os.makedirs(self.upload_dir, mode=0o700, exist_ok=True)
+        self.db = DB(os.path.join(data_dir, "messenger.db"))
         self.hub = Hub()
+        self.limits = security.RateLimiter()
         self.plugins = PluginManager(self)
         self.routes = []
-        self._register_core_routes()
+        self._ctx = threading.local()
+        self._stop = threading.Event()
+        self.service_bot = self._ensure_service_bot()
+
+        from . import auth, routes, secret
+        auth.register(self)
+        routes.register(self)
+        secret.register(self)
 
     # ================================================================ роутинг
-    def add_route(self, method, path, fn, auth=True, raw=False):
+    def add_route(self, method, path, fn, auth=True, raw=False, locked_ok=False):
         pattern = re.sub(r"\{(\w+)\}", r"(?P<\1>[^/]+)", path)
-        self.routes.append((method.upper(), re.compile(pattern), fn, auth, raw))
+        self.routes.append((method.upper(), re.compile(pattern), fn, auth, raw, locked_ok))
 
-    def route(self, method, path, auth=True, raw=False):
+    def route(self, method, path, auth=True, raw=False, locked_ok=False):
         def deco(fn):
-            self.add_route(method, path, fn, auth, raw)
+            self.add_route(method, path, fn, auth, raw, locked_ok)
             return fn
         return deco
 
-    # ================================================================ пользователи
-    @staticmethod
-    def hash_password(password):
-        salt = secrets.token_bytes(16)
-        digest = hashlib.scrypt(password.encode(), salt=salt, n=2**14, r=8, p=1)
-        return salt.hex() + "$" + digest.hex()
+    @property
+    def current_session(self):
+        """Сессия обрабатываемого запроса (id) — к ней привязаны секретные чаты."""
+        return getattr(self._ctx, "session_id", None)
 
-    @staticmethod
-    def check_password(password, stored):
-        salt_hex, digest_hex = stored.split("$")
-        digest = hashlib.scrypt(password.encode(), salt=bytes.fromhex(salt_hex), n=2**14, r=8, p=1)
-        return hmac.compare_digest(digest.hex(), digest_hex)
+    @current_session.setter
+    def current_session(self, value):
+        self._ctx.session_id = value
+
+    def limit(self, key, limit, window):
+        wait = self.limits.hit(key, limit, window)
+        if wait:
+            raise HttpError(429, "err.flood", extra={"retry_after": wait}, seconds=wait)
+
+    # ================================================================ пользователи
+    def _ensure_service_bot(self):
+        bot = self.db.one("SELECT * FROM users WHERE username = ?", (SERVICE_BOT,))
+        if bot and not bot["is_bot"]:     # имя успел занять человек до обновления
+            self.db.execute("UPDATE users SET username = ? WHERE id = ?", (f"user_{bot['id']}", bot["id"]))
+            bot = None
+        return bot or self.create_user(SERVICE_BOT, None, "Messenger", is_bot=True)
 
     def create_user(self, username, password, display_name, is_bot=False):
+        hashed = "!" if password is None else security.hash_password(password)
         cur = self.db.execute(
             "INSERT INTO users (username, display_name, password_hash, is_bot, created_at) VALUES (?,?,?,?,?)",
-            (username, display_name, self.hash_password(password), int(is_bot), time.time()),
-        )
+            (username, display_name, hashed, int(is_bot), time.time()))
         return self.get_user(cur.lastrowid)
 
     def get_user(self, user_id):
         return self.db.one("SELECT * FROM users WHERE id = ?", (user_id,))
 
-    def user_public(self, user):
+    def user_public(self, user, viewer_id=None):
+        """Данные пользователя глазами viewer_id. Без viewer_id — только то, что видно всем."""
         if not user:
             return None
+        own = viewer_id == user["id"]
+        bot, gone = bool(user["is_bot"]), bool(user["deleted"])
+        blocked = not own and viewer_id is not None and self.has_blocked(user["id"], viewer_id)
+        photo = not gone and not blocked and self.privacy_allows(user, viewer_id, "photo")
+        viewer = None if own or viewer_id is None or bot or blocked or gone else self.get_user(viewer_id)
+        # взаимность, как в Telegram: скрыл своё время — не видишь чужое
+        seen = own or (viewer is not None and self.privacy_allows(user, viewer_id, "last_seen")
+                       and self.privacy_allows(viewer, user["id"], "last_seen"))
         return {
-            "id": user["id"],
-            "username": user["username"],
-            "display_name": user["display_name"],
-            "bio": user.get("bio") or "",
-            "avatar": f"/files/{user['avatar']}" if user.get("avatar") else None,
-            "is_bot": bool(user["is_bot"]),
-            "online": bool(user["is_bot"]) or self.hub.is_online(user["id"]),
-            "last_seen": user.get("last_seen"),
+            "id": user["id"], "username": user["username"], "display_name": user["display_name"],
+            "bio": "" if blocked or gone or viewer_id is None else user["bio"],
+            "avatar": f"/files/{user['avatar']}" if user["avatar"] and photo else None,
+            "is_bot": bot, "is_deleted": gone,
+            "online": bot or (seen and self.hub.is_online(user["id"])),
+            "last_seen": user["last_seen"] if seen else None,
+            "last_seen_hidden": not seen,
         }
 
-    def user_by_token(self, token):
-        if not token:
-            return None
-        return self.db.one(
-            "SELECT u.* FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token = ?", (token,)
-        )
+    def privacy(self, user):
+        saved = json.loads(user["privacy"] or "{}")
+        return {k: saved.get(k, default) for k, (_, default) in PRIVACY.items()}
 
-    def new_session(self, user_id):
-        token = secrets.token_urlsafe(32)
-        self.db.execute("INSERT INTO sessions (token, user_id, created_at) VALUES (?,?,?)",
-                        (token, user_id, time.time()))
-        return token
+    def is_contact(self, owner_id, other_id):
+        """Контакт — тот, кому владелец сам писал в личном чате."""
+        return bool(self.db.one(
+            """SELECT 1 AS x FROM chats c
+               JOIN chat_members a ON a.chat_id = c.id AND a.user_id = ?
+               JOIN chat_members b ON b.chat_id = c.id AND b.user_id = ?
+               WHERE c.type = 'private' AND EXISTS
+                     (SELECT 1 FROM messages m WHERE m.chat_id = c.id AND m.user_id = ?)""",
+            (owner_id, other_id, owner_id)))
+
+    def privacy_allows(self, owner, viewer_id, key):
+        if owner["id"] == viewer_id or owner["is_bot"]:
+            return True
+        rule = self.privacy(owner)[key]
+        return rule == "everyone" or (rule == "contacts" and viewer_id is not None
+                                      and self.is_contact(owner["id"], viewer_id))
+
+    def has_blocked(self, user_id, other_id):
+        return bool(self.db.one("SELECT 1 AS x FROM blocks WHERE user_id = ? AND blocked_id = ?", (user_id, other_id)))
 
     def contacts_of(self, user_id):
-        rows = self.db.all(
+        """Все, с кем есть общий чат (кому рассылать изменения профиля)."""
+        return [r["user_id"] for r in self.db.all(
             """SELECT DISTINCT m2.user_id FROM chat_members m1
                JOIN chat_members m2 ON m1.chat_id = m2.chat_id
-               WHERE m1.user_id = ? AND m2.user_id != ?""",
-            (user_id, user_id),
-        )
-        return [r["user_id"] for r in rows]
+               WHERE m1.user_id = ? AND m2.user_id != ?""", (user_id, user_id))]
+
+    def can_see_user(self, viewer_id, other):
+        """Профиль по id доступен, только если есть общий чат (иначе перебором id можно собрать всех)."""
+        return bool(other) and (other["id"] == viewer_id or bool(other["is_bot"])
+                                or other["id"] in self.contacts_of(viewer_id))
+
+    def broadcast_profile(self, user_id):
+        user = self.get_user(user_id)
+        for uid in [user_id, *self.contacts_of(user_id)]:
+            self.hub.send(uid, "user:update", self.user_public(user, uid))
+
+    def set_presence(self, user_id, online):
+        if not online:
+            self.db.execute("UPDATE users SET last_seen = ? WHERE id = ?", (time.time(), user_id))
+        user = self.get_user(user_id)
+        if not user:
+            return
+        for uid in self.contacts_of(user_id):
+            seen = self.user_public(user, uid)
+            if not seen["last_seen_hidden"]:
+                self.hub.send(uid, "presence", {"user_id": user_id, "online": seen["online"],
+                                                "last_seen": seen["last_seen"]})
+
+    def service_notify(self, user_id, key, **params):
+        """Служебное уведомление (новый вход, смена пароля) в личный чат; видно на языке получателя."""
+        chat_id = self.get_or_create_private(self.service_bot["id"], user_id)
+        params = {k: str(v) for k, v in params.items()}
+        self.post_message(chat_id, self.service_bot["id"], i18n.t(key, **params), run_hooks=False,
+                          meta={"i18n": key, "params": params})
+
+    def delete_account(self, user_id):
+        """Удалить аккаунт: данные стираются, для собеседников остаётся «Удалённый аккаунт»."""
+        contacts = self.contacts_of(user_id)
+        for row in self.db.all(
+                """SELECT c.* FROM chat_members m JOIN chats c ON c.id = m.chat_id WHERE m.user_id = ?
+                   AND (c.type = 'group' OR c.secret = 1
+                        OR (SELECT COUNT(*) FROM chat_members x WHERE x.chat_id = c.id) = 1
+                        OR c.id IN (SELECT y.chat_id FROM chat_members y WHERE y.user_id = ?))""",
+                (user_id, self.service_bot["id"])):
+            if row["type"] == "group":
+                self.remove_from_group(row, user_id)
+            else:
+                self.delete_chat(row["id"])
+        self.end_sessions(user_id)
+        with self.db.tx() as db:
+            for table in ("recovery_codes", "security_events", "blocks"):
+                db.execute(f"DELETE FROM {table} WHERE user_id = ?", (user_id,))
+            db.execute(
+                """UPDATE users SET username = ?, display_name = '', bio = '', avatar = NULL, password_hash = '!',
+                   totp_secret = NULL, totp_pending = NULL, privacy = '{}', deleted = 1, last_seen = NULL,
+                   delete_after_days = 0 WHERE id = ?""", (f"deleted_{user_id}", user_id))
+        for uid in contacts:
+            self.hub.send(uid, "user:update", self.user_public(self.get_user(user_id), uid))
+
+    # ================================================================ сессии
+    def end_sessions(self, user_id, keep=None, only=None):
+        """Завершить сессии: все, все кроме keep или одну only. Вместе с ними — их секретные чаты."""
+        rows = self.db.all("SELECT id FROM auth_sessions WHERE user_id = ?", (user_id,))
+        ids = [r["id"] for r in rows if r["id"] != keep and (only is None or r["id"] == only)]
+        for sid in ids:
+            self.db.execute("DELETE FROM auth_sessions WHERE id = ?", (sid,))
+            self.hub.close_session(sid)
+            for row in self.db.all("SELECT chat_id FROM secret_chats WHERE initiator_sid = ? OR peer_sid = ?",
+                                   (sid, sid)):
+                self.delete_chat(row["chat_id"])
+        return len(ids)
 
     # ================================================================ файлы
-    def save_upload(self, owner_id, name, mime, data):
-        token = secrets.token_urlsafe(24)
-        with open(os.path.join(self.upload_dir, token), "wb") as f:
-            f.write(data)
-        cur = self.db.execute(
-            "INSERT INTO files (token, owner_id, name, mime, size, created_at) VALUES (?,?,?,?,?,?)",
-            (token, owner_id, name, mime, len(data), time.time()),
-        )
-        return self.file_public(self.db.one("SELECT * FROM files WHERE id = ?", (cur.lastrowid,)))
+    def save_upload(self, owner_id, name, data):
+        with self.db.tx() as db:
+            used = db.one("SELECT COALESCE(SUM(size), 0) AS n FROM files WHERE owner_id = ?", (owner_id,))["n"]
+            if used + len(data) > USER_QUOTA:
+                raise HttpError(413, "err.quota")
+            token = secrets.token_urlsafe(24)
+            with open(os.path.join(self.upload_dir, token), "xb") as f:
+                f.write(data)
+            cur = db.execute(
+                "INSERT INTO files (token, owner_id, name, mime, size, created_at) VALUES (?,?,?,?,?,?)",
+                (token, owner_id, security.clean_filename(name), security.sniff_mime(data), len(data), time.time()))
+            return self.file_public(db.one("SELECT * FROM files WHERE id = ?", (cur.lastrowid,)))
 
     @staticmethod
     def file_public(f):
@@ -173,6 +246,51 @@ class Messenger:
         if not f or f["owner_id"] != user_id:
             raise HttpError(404, "err.file_not_found")
         return f
+
+    def own_image(self, file_id, user_id):
+        f = self.own_file(file_id, user_id)
+        if not IMAGE_MIME.fullmatch(f["mime"]):
+            raise HttpError(400, "err.image_required")
+        return f
+
+    def can_read_file(self, f, user_id):
+        """Файл видят: владелец, участники чата с этим файлом и все, кому показан аватар."""
+        if f["owner_id"] == user_id:
+            return True
+        for row in self.db.all(
+                """SELECT c.id, c.secret FROM message_files mf JOIN messages m ON m.id = mf.message_id
+                   JOIN chats c ON c.id = m.chat_id JOIN chat_members cm ON cm.chat_id = c.id AND cm.user_id = ?
+                   WHERE mf.file_id = ?""", (user_id, f["id"])):
+            if not row["secret"] or self.secret_access(row["id"], user_id):
+                return True
+        if self.db.one("SELECT 1 AS x FROM chats c JOIN chat_members m ON m.chat_id = c.id AND m.user_id = ? "
+                       "WHERE c.avatar = ?", (user_id, f["token"])):
+            return True
+        owner = self.db.one("SELECT * FROM users WHERE avatar = ?", (f["token"],))
+        return bool(owner) and bool(self.user_public(owner, user_id)["avatar"])
+
+    _UNUSED = """NOT EXISTS (SELECT 1 FROM message_files mf WHERE mf.file_id = f.id)
+                 AND NOT EXISTS (SELECT 1 FROM users u WHERE u.avatar = f.token)
+                 AND NOT EXISTS (SELECT 1 FROM chats c WHERE c.avatar = f.token)"""
+
+    def collect_files(self, older_than=0):
+        """Стереть с диска файлы, на которые больше никто не ссылается."""
+        for f in self.db.all(f"SELECT * FROM files f WHERE created_at < ? AND {self._UNUSED}",
+                             (time.time() - older_than,)):
+            self._erase_file(f)
+
+    def _erase_if_unused(self, file_ids):
+        for fid in set(file_ids):
+            f = self.db.one(f"SELECT * FROM files f WHERE id = ? AND {self._UNUSED}", (fid,))
+            if f:
+                self._erase_file(f)
+
+    def _erase_file(self, f):
+        self.db.execute("DELETE FROM files WHERE id = ?", (f["id"],))
+        try:
+            os.remove(os.path.join(self.upload_dir, f["token"]))
+        except OSError:
+            pass
 
     # ================================================================ чаты
     def get_chat(self, chat_id):
@@ -185,10 +303,25 @@ class Messenger:
         return bool(self.db.one("SELECT 1 AS x FROM chat_members WHERE chat_id = ? AND user_id = ?",
                                 (chat_id, user_id)))
 
-    def require_member(self, chat_id, user_id):
+    def secret_access(self, chat_id, user_id):
+        """Секретный чат доступен только с того устройства, где его создали или приняли."""
+        s = self.db.one("SELECT * FROM secret_chats WHERE chat_id = ?", (chat_id,))
+        sid = self.current_session
+        if not s or sid is None:
+            return False
+        if user_id == s["initiator_id"]:
+            return sid == s["initiator_sid"]
+        return user_id == s["peer_id"] and (s["status"] == "pending" or sid == s["peer_sid"])
+
+    def require_member(self, chat_id, user_id, allow_secret=False):
         chat = self.get_chat(chat_id)
         if not chat or not self.is_member(chat_id, user_id):
             raise HttpError(404, "err.chat_not_found")
+        if chat["secret"]:
+            if not self.secret_access(chat_id, user_id):
+                raise HttpError(404, "err.chat_not_found")
+            if not allow_secret:
+                raise HttpError(400, "err.secret_unsupported")
         return chat
 
     def require_owner(self, chat, user_id):
@@ -197,137 +330,182 @@ class Messenger:
         if chat["created_by"] != user_id:
             raise HttpError(403, "err.owner_only")
 
+    def require_can_write(self, chat, user_id):
+        """Личный чат: проверяем блокировку и настройку «кто может мне писать»."""
+        if chat["type"] == "private":
+            for uid in self.member_ids(chat["id"]):
+                if uid != user_id:
+                    self.require_can_message(user_id, self.get_user(uid))
+
+    def require_can_message(self, user_id, peer):
+        if self.has_blocked(user_id, peer["id"]):
+            raise HttpError(403, "err.you_blocked")
+        if peer["deleted"] or self.has_blocked(peer["id"], user_id) \
+                or not self.privacy_allows(peer, user_id, "messages"):
+            raise HttpError(403, "err.cannot_message")
+
     def get_or_create_private(self, user_a, user_b):
         """Личный чат двух пользователей. Если user_a == user_b — это «Избранное»."""
-        if user_a == user_b:
-            row = self.db.one(
-                """SELECT c.id FROM chats c JOIN chat_members m ON m.chat_id = c.id AND m.user_id = ?
-                   WHERE c.type = 'private' AND (SELECT COUNT(*) FROM chat_members WHERE chat_id = c.id) = 1""",
-                (user_a,),
-            )
-            members = (user_a,)
-        else:
-            row = self.db.one(
-                """SELECT c.id FROM chats c
-                   JOIN chat_members a ON a.chat_id = c.id AND a.user_id = ?
-                   JOIN chat_members b ON b.chat_id = c.id AND b.user_id = ?
-                   WHERE c.type = 'private'""",
-                (user_a, user_b),
-            )
-            members = (user_a, user_b)
-        if row:
-            return row["id"]
-        cur = self.db.execute("INSERT INTO chats (type, created_by, created_at) VALUES ('private', ?, ?)",
-                              (user_a, time.time()))
-        chat_id = cur.lastrowid
-        for uid in members:
-            self.db.execute("INSERT INTO chat_members (chat_id, user_id) VALUES (?, ?)", (chat_id, uid))
+        with self.db.tx() as db:
+            if user_a == user_b:
+                members = (user_a,)
+                row = db.one(
+                    """SELECT c.id FROM chats c JOIN chat_members m ON m.chat_id = c.id AND m.user_id = ?
+                       WHERE c.type = 'private' AND c.secret = 0
+                       AND (SELECT COUNT(*) FROM chat_members WHERE chat_id = c.id) = 1""", (user_a,))
+            else:
+                members = (user_a, user_b)
+                row = db.one(
+                    """SELECT c.id FROM chats c
+                       JOIN chat_members a ON a.chat_id = c.id AND a.user_id = ?
+                       JOIN chat_members b ON b.chat_id = c.id AND b.user_id = ?
+                       WHERE c.type = 'private' AND c.secret = 0""", (user_a, user_b))
+            if row:
+                return row["id"]
+            chat_id = db.execute("INSERT INTO chats (type, created_by, created_at) VALUES ('private', ?, ?)",
+                                 (user_a, time.time())).lastrowid
+            for uid in members:
+                db.execute("INSERT INTO chat_members (chat_id, user_id) VALUES (?, ?)", (chat_id, uid))
         self.plugins.emit("chat:created", self.get_chat(chat_id))
         return chat_id
 
+    def check_can_add(self, adder_id, user):
+        if not user or user["deleted"]:
+            raise HttpError(404, "err.user_not_found")
+        if user["id"] != adder_id and (self.has_blocked(user["id"], adder_id)
+                                       or not self.privacy_allows(user, adder_id, "groups")):
+            raise HttpError(403, "err.cannot_add", name=user["display_name"])
+
     def create_group(self, title, creator, member_ids):
-        cur = self.db.execute("INSERT INTO chats (type, title, created_by, created_at) VALUES ('group', ?, ?, ?)",
-                              (title, creator["id"], time.time()))
-        chat_id = cur.lastrowid
-        for uid in {creator["id"], *member_ids}:
-            if self.get_user(uid):
-                self.db.execute("INSERT OR IGNORE INTO chat_members (chat_id, user_id) VALUES (?, ?)", (chat_id, uid))
+        ids = {creator["id"], *member_ids}
+        if len(ids) > MAX_GROUP:
+            raise HttpError(400, "err.group_full")
+        for uid in ids:
+            self.check_can_add(creator["id"], self.get_user(uid))
+        with self.db.tx() as db:
+            chat_id = db.execute("INSERT INTO chats (type, title, created_by, created_at) VALUES ('group', ?, ?, ?)",
+                                 (title, creator["id"], time.time())).lastrowid
+            for uid in ids:
+                db.execute("INSERT INTO chat_members (chat_id, user_id) VALUES (?, ?)", (chat_id, uid))
         self.system_message(chat_id, "sys.group_created", name=creator["display_name"], title=title)
-        self.hub.send_many(self.member_ids(chat_id), "chat:new", {"chat_id": chat_id})
+        self.hub.send_many(ids, "chat:new", {"chat_id": chat_id})
         self.plugins.emit("chat:created", self.get_chat(chat_id))
         return chat_id
+
+    def remove_from_group(self, chat, user_id):
+        """Убрать участника. Если ушёл создатель — права переходят следующему; пустая группа удаляется."""
+        with self.db.tx() as db:
+            db.execute("DELETE FROM chat_members WHERE chat_id = ? AND user_id = ?", (chat["id"], user_id))
+            left = db.one("SELECT m.user_id FROM chat_members m JOIN users u ON u.id = m.user_id "
+                          "WHERE m.chat_id = ? AND u.is_bot = 0 ORDER BY m.rowid LIMIT 1", (chat["id"],))
+            if left and chat["created_by"] == user_id:
+                db.execute("UPDATE chats SET created_by = ? WHERE id = ?", (left["user_id"], chat["id"]))
+        self.hub.send(user_id, "chat:removed", {"chat_id": chat["id"]})
+        if not left:
+            self.delete_chat(chat["id"])
+        return bool(left)
+
+    def delete_chat(self, chat_id):
+        members = self.member_ids(chat_id)
+        files = [r["file_id"] for r in self.db.all(
+            "SELECT mf.file_id FROM message_files mf JOIN messages m ON m.id = mf.message_id WHERE m.chat_id = ?",
+            (chat_id,))]
+        self.db.execute("DELETE FROM chats WHERE id = ?", (chat_id,))
+        self._erase_if_unused(files)
+        self.hub.send_many(members, "chat:removed", {"chat_id": chat_id})
 
     def serialize_chat(self, chat, for_user_id):
         members = self.db.all(
             """SELECT u.*, m.last_read_id, m.muted FROM users u
-               JOIN chat_members m ON m.user_id = u.id WHERE m.chat_id = ?""",
-            (chat["id"],),
-        )
+               JOIN chat_members m ON m.user_id = u.id WHERE m.chat_id = ?""", (chat["id"],))
         me = next((m for m in members if m["id"] == for_user_id), None)
-        is_saved = chat["type"] == "private" and len(members) == 1
+        public = {m["id"]: self.user_public(m, for_user_id) for m in members}
+        is_saved = chat["type"] == "private" and not chat["secret"] and len(members) == 1
         peer = None
         if chat["type"] == "private":
-            peer = next((m for m in members if m["id"] != for_user_id), me)
+            peer = next((public[m["id"]] for m in members if m["id"] != for_user_id), None)
             title = i18n.t("chat.saved") if is_saved else (peer["display_name"] if peer else "")
-            avatar = None if is_saved else (f"/files/{peer['avatar']}" if peer and peer.get("avatar") else None)
+            avatar = peer["avatar"] if peer else None
         else:
             title = chat["title"]
-            avatar = f"/files/{chat['avatar']}" if chat.get("avatar") else None
-        last = self.db.one("SELECT * FROM messages WHERE chat_id = ? AND deleted = 0 ORDER BY id DESC LIMIT 1",
-                           (chat["id"],))
+            avatar = f"/files/{chat['avatar']}" if chat["avatar"] else None
+        last = self.db.one("SELECT * FROM messages WHERE chat_id = ? ORDER BY id DESC LIMIT 1", (chat["id"],))
         unread = self.db.one(
-            """SELECT COUNT(*) AS n FROM messages WHERE chat_id = ? AND deleted = 0 AND id > ?
+            """SELECT COUNT(*) AS n FROM messages WHERE chat_id = ? AND id > ?
                AND (user_id IS NULL OR user_id != ?)""",
-            (chat["id"], me["last_read_id"] if me else 0, for_user_id),
-        )["n"]
+            (chat["id"], me["last_read_id"] if me else 0, for_user_id))["n"]
         pinned = None
-        if chat.get("pinned_message_id"):
-            row = self.db.one("SELECT * FROM messages WHERE id = ? AND deleted = 0", (chat["pinned_message_id"],))
+        if chat["pinned_message_id"]:
+            row = self.db.one("SELECT * FROM messages WHERE id = ? AND chat_id = ?",
+                              (chat["pinned_message_id"], chat["id"]))
             pinned = self.serialize_message(row) if row else None
-        return {
-            "id": chat["id"],
-            "type": chat["type"],
-            "title": title,
-            "avatar": avatar,
-            "is_saved": is_saved,
-            "peer": None if is_saved else self.user_public(peer),
-            "owner_id": chat["created_by"],
-            "members": [self.user_public(m) for m in members],
+        data = {
+            "id": chat["id"], "type": chat["type"], "title": title, "avatar": avatar, "is_saved": is_saved,
+            "peer": peer, "owner_id": chat["created_by"], "ttl": chat["ttl"],
+            "members": list(public.values()),
             "read_state": {str(m["id"]): m["last_read_id"] for m in members},
-            "unread": unread,
-            "muted": bool(me and me["muted"]),
-            "pinned": pinned,
+            "unread": unread, "muted": bool(me and me["muted"]), "pinned": pinned,
+            "blocked": bool(peer) and self.has_blocked(for_user_id, peer["id"]),
             "last_message": self.serialize_message(last) if last else None,
+            "secret": None,
         }
+        if chat["secret"]:
+            s = self.db.one("SELECT * FROM secret_chats WHERE chat_id = ?", (chat["id"],))
+            data["secret"] = {"status": s["status"], "initiator": s["initiator_id"] == for_user_id,
+                              "initiator_id": s["initiator_id"], "peer_id": s["peer_id"],
+                              "initiator_key": s["initiator_key"], "peer_key": s["peer_key"]}
+        return data
 
-    def notify_chat_update(self, chat_id, extra_user_ids=()):
-        self.hub.send_many([*self.member_ids(chat_id), *extra_user_ids], "chat:update", {"chat_id": chat_id})
+    def notify_chat_update(self, chat_id):
+        self.hub.send_many(self.member_ids(chat_id), "chat:update", {"chat_id": chat_id})
+
+    def emit_to_chat(self, chat_id, event, data):
+        s = self.db.one("SELECT * FROM secret_chats WHERE chat_id = ?", (chat_id,))
+        if s:       # секретный чат: события только двум его устройствам
+            self.hub.send(s["initiator_id"], event, data, session_id=s["initiator_sid"])
+            if s["peer_sid"]:
+                self.hub.send(s["peer_id"], event, data, session_id=s["peer_sid"])
+            return
+        self.hub.send_many(self.member_ids(chat_id), event, data)
 
     # ================================================================ сообщения
     def reply_preview(self, message_id):
         row = self.db.one("SELECT * FROM messages WHERE id = ?", (message_id,))
-        if not row or row["deleted"]:
-            return {"id": message_id, "deleted": True, "text": i18n.t("msg.deleted"), "type": "text", "sender_name": ""}
+        if not row:
+            return {"id": message_id, "deleted": True, "text": "", "type": "text", "sender_name": ""}
         sender = self.get_user(row["user_id"]) if row["user_id"] else None
         meta = json.loads(row["meta"] or "{}")
-        return {
-            "id": row["id"],
-            "text": row["text"][:200],
-            "type": row["type"],
-            "file_name": (meta.get("file") or {}).get("name"),
-            "sender_name": sender["display_name"] if sender else "",
-        }
+        return {"id": row["id"], "text": row["text"][:200], "type": row["type"],
+                "file_name": (meta.get("file") or {}).get("name"),
+                "sender_name": sender["display_name"] if sender else ""}
 
     def serialize_message(self, m):
         msg = {
-            "id": m["id"],
-            "chat_id": m["chat_id"],
-            "text": m["text"],
-            "type": m["type"],
-            "created_at": m["created_at"],
-            "edited": bool(m.get("edited_at")),
-            "forwarded_from": m.get("forwarded_from"),
-            "reply": self.reply_preview(m["reply_to"]) if m.get("reply_to") else None,
+            "id": m["id"], "chat_id": m["chat_id"], "text": m["text"], "type": m["type"],
+            "created_at": m["created_at"], "edited": bool(m["edited_at"]),
+            "forwarded_from": m["forwarded_from"], "ttl": m["ttl"], "expires_at": m["expires_at"],
+            "reply": self.reply_preview(m["reply_to"]) if m["reply_to"] else None,
             "sender": self.user_public(self.get_user(m["user_id"])) if m["user_id"] else None,
             "meta": json.loads(m["meta"] or "{}"),
         }
-        return self.plugins.filter("message:render", msg)
+        # плагины не видят секретные чаты
+        return msg if m["type"] == "secret" else self.plugins.filter("message:render", msg)
 
     def system_message(self, chat_id, key, **params):
         """Системное сообщение. Хранит ключ перевода, клиент показывает его на языке пользователя."""
         params = {k: str(v) for k, v in params.items()}
-        text = i18n.t(key, lang=i18n.DEFAULT_LANG, **params)
-        return self.post_message(chat_id, None, text, type="system", run_hooks=False,
-                                 meta={"i18n": key, "params": params})
+        return self.post_message(chat_id, None, i18n.t(key, lang=i18n.DEFAULT_LANG, **params), type="system",
+                                 run_hooks=False, meta={"i18n": key, "params": params})
 
     def post_message(self, chat_id, user_id, text, type="text", meta=None, run_hooks=True,
                      reply_to=None, forwarded_from=None):
-        text = (text or "").strip()
+        text = security.clean_text(text)
         meta = meta or {}
-        if not text and not meta.get("file"):
+        if not text and not meta.get("file") and type != "secret":
             raise HttpError(400, "err.empty_message")
         if len(text) > MAX_TEXT:
             raise HttpError(400, "err.too_long", max=MAX_TEXT)
+        chat = self.get_chat(chat_id)
         if reply_to:
             target = self.db.one("SELECT chat_id FROM messages WHERE id = ?", (int(reply_to),))
             reply_to = int(reply_to) if target and target["chat_id"] == chat_id else None
@@ -337,18 +515,22 @@ class Messenger:
             draft = self.plugins.filter("message:before", draft, blockable=True)
             if draft is None:
                 raise HttpError(400, "err.blocked")
-        cur = self.db.execute(
-            """INSERT INTO messages (chat_id, user_id, text, type, meta, reply_to, forwarded_from, created_at)
-               VALUES (?,?,?,?,?,?,?,?)""",
-            (chat_id, draft["user_id"], draft["text"], draft["type"],
-             json.dumps(draft["meta"], ensure_ascii=False), draft.get("reply_to"),
-             draft.get("forwarded_from"), time.time()),
-        )
-        message_id = cur.lastrowid
-        if user_id:  # своё сообщение сразу прочитано отправителем
-            self.db.execute("UPDATE chat_members SET last_read_id = ? WHERE chat_id = ? AND user_id = ?",
-                            (message_id, chat_id, user_id))
-        msg = self.serialize_message(self.db.one("SELECT * FROM messages WHERE id = ?", (message_id,)))
+        now = time.time()
+        expires = now + chat["ttl"] if chat["ttl"] and not chat["secret"] else None
+        with self.db.tx() as db:
+            message_id = db.execute(
+                """INSERT INTO messages (chat_id, user_id, text, type, meta, reply_to, forwarded_from, created_at,
+                   ttl, expires_at) VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                (chat_id, draft["user_id"], draft["text"], draft["type"],
+                 json.dumps(draft["meta"], ensure_ascii=False), draft.get("reply_to"), draft.get("forwarded_from"),
+                 now, chat["ttl"] if type == "secret" else 0, expires)).lastrowid
+            if meta.get("file"):
+                db.execute("INSERT OR IGNORE INTO message_files (message_id, file_id) VALUES (?, ?)",
+                           (message_id, meta["file"]["id"]))
+            if user_id:  # своё сообщение сразу прочитано отправителем
+                db.execute("UPDATE chat_members SET last_read_id = ? WHERE chat_id = ? AND user_id = ?",
+                           (message_id, chat_id, user_id))
+            msg = self.serialize_message(db.one("SELECT * FROM messages WHERE id = ?", (message_id,)))
         self.emit_to_chat(chat_id, "message:new", msg)
         if run_hooks:
             self.plugins.emit("message:after", msg)
@@ -357,632 +539,65 @@ class Messenger:
         return msg
 
     def refresh_message(self, message_id):
-        row = self.db.one("SELECT * FROM messages WHERE id = ? AND deleted = 0", (message_id,))
+        row = self.db.one("SELECT * FROM messages WHERE id = ?", (message_id,))
         if row:
             self.emit_to_chat(row["chat_id"], "message:update", self.serialize_message(row))
 
-    def emit_to_chat(self, chat_id, event, data):
-        self.hub.send_many(self.member_ids(chat_id), event, data)
-
-    def set_presence(self, user_id, online):
-        last_seen = None
-        if not online:
-            last_seen = time.time()
-            self.db.execute("UPDATE users SET last_seen = ? WHERE id = ?", (last_seen, user_id))
-        self.hub.send_many(self.contacts_of(user_id), "presence",
-                           {"user_id": user_id, "online": online, "last_seen": last_seen})
-
-    # ================================================================ API ядра
-    def _register_core_routes(self):
-        r = self.route
-
-        # ---------------------------------------------------- аккаунт
-        @r("GET", "/api/config", auth=False)
-        def config(req):
-            return {
-                "plugins": self.plugins.loaded,
-                "client_scripts": self.plugins.client_scripts,
-                "client_styles": self.plugins.client_styles,
-                "max_upload": MAX_UPLOAD,
-                "commands": [{"name": n, "description": c["description"]}
-                             for n, c in sorted(self.plugins.commands.items())],
-            }
-
-        @r("GET", "/api/locales", auth=False)
-        def locales(req):
-            return {"languages": i18n.languages(), "default": i18n.DEFAULT_LANG}
-
-        @r("GET", "/api/locales/{code}", auth=False)
-        def locale(req, code):
-            return i18n.bundle(code)
-
-        @r("POST", "/api/register", auth=False)
-        def register(req):
-            username = str(req.body.get("username", "")).strip()
-            password = str(req.body.get("password", ""))
-            display_name = str(req.body.get("display_name", "")).strip()[:64] or username
-            if not USERNAME_RE.match(username):
-                raise HttpError(400, "err.username_invalid")
-            if len(password) < 4:
-                raise HttpError(400, "err.password_short")
-            if self.db.one("SELECT 1 AS x FROM users WHERE username = ?", (username,)):
-                raise HttpError(409, "err.username_taken")
-            user = self.create_user(username, password, display_name)
-            token = self.new_session(user["id"])
-            self.get_or_create_private(user["id"], user["id"])  # «Избранное»
-            self.plugins.emit("user:registered", user)
-            return {"token": token, "user": self.user_public(user)}
-
-        @r("POST", "/api/login", auth=False)
-        def login(req):
-            user = self.db.one("SELECT * FROM users WHERE username = ? AND is_bot = 0",
-                               (str(req.body.get("username", "")).strip(),))
-            if not user or not self.check_password(str(req.body.get("password", "")), user["password_hash"]):
-                raise HttpError(401, "err.bad_credentials")
-            return {"token": self.new_session(user["id"]), "user": self.user_public(user)}
-
-        @r("POST", "/api/logout")
-        def logout(req):
-            self.db.execute("DELETE FROM sessions WHERE token = ?", (req.token,))
-            return {"ok": True}
-
-        @r("GET", "/api/me")
-        def me(req):
-            return self.user_public(req.user)
-
-        @r("PATCH", "/api/me")
-        def update_me(req):
-            b, sets = req.body, {}
-            if "display_name" in b:
-                name = str(b["display_name"]).strip()[:64]
-                if not name:
-                    raise HttpError(400, "err.name_empty")
-                sets["display_name"] = name
-            if "bio" in b:
-                sets["bio"] = str(b["bio"] or "").strip()[:200]
-            if "username" in b:
-                username = str(b["username"]).strip()
-                if not USERNAME_RE.match(username):
-                    raise HttpError(400, "err.username_invalid")
-                taken = self.db.one("SELECT id FROM users WHERE username = ? AND id != ?", (username, req.user["id"]))
-                if taken:
-                    raise HttpError(409, "err.username_taken")
-                sets["username"] = username
-            if "avatar_file_id" in b:
-                if b["avatar_file_id"] is None:
-                    sets["avatar"] = None
-                else:
-                    f = self.own_file(b["avatar_file_id"], req.user["id"])
-                    if not IMAGE_MIME.match(f["mime"]):
-                        raise HttpError(400, "err.image_required")
-                    sets["avatar"] = f["token"]
-            if sets:
-                cols = ", ".join(f"{k} = ?" for k in sets)
-                self.db.execute(f"UPDATE users SET {cols} WHERE id = ?", (*sets.values(), req.user["id"]))
-            user = self.user_public(self.get_user(req.user["id"]))
-            self.hub.send_many([req.user["id"], *self.contacts_of(req.user["id"])], "user:update", user)
-            self.plugins.emit("user:updated", user)
-            return user
-
-        @r("POST", "/api/me/password")
-        def change_password(req):
-            if not self.check_password(str(req.body.get("old_password", "")), req.user["password_hash"]):
-                raise HttpError(400, "err.wrong_password")
-            new = str(req.body.get("new_password", ""))
-            if len(new) < 4:
-                raise HttpError(400, "err.password_short")
-            self.db.execute("UPDATE users SET password_hash = ? WHERE id = ?", (self.hash_password(new), req.user["id"]))
-            # завершаем все остальные сессии
-            self.db.execute("DELETE FROM sessions WHERE user_id = ? AND token != ?", (req.user["id"], req.token))
-            return {"ok": True}
-
-        # ---------------------------------------------------- пользователи
-        @r("GET", "/api/users")
-        def users(req):
-            q = "%" + req.query.get("q", "").strip() + "%"
-            rows = self.db.all(
-                """SELECT * FROM users WHERE id != ? AND (username LIKE ? OR display_name LIKE ?)
-                   ORDER BY is_bot, display_name LIMIT 50""",
-                (req.user["id"], q, q),
-            )
-            return [self.user_public(u) for u in rows]
-
-        @r("GET", "/api/users/{user_id}")
-        def user_profile(req, user_id):
-            user = self.get_user(int(user_id))
-            if not user:
-                raise HttpError(404, "err.user_not_found")
-            return self.user_public(user)
-
-        # ---------------------------------------------------- файлы
-        @r("POST", "/api/upload", raw=True)
-        def upload(req):
-            if not req.raw:
-                raise HttpError(400, "err.empty_file")
-            name = os.path.basename(unquote(req.headers.get("X-File-Name") or "file"))[:200] or "file"
-            mime = (req.headers.get("Content-Type") or "").split(";")[0].strip().lower()
-            if not mime or mime == "application/octet-stream":
-                mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
-            return self.save_upload(req.user["id"], name, mime, req.raw)
-
-        # ---------------------------------------------------- чаты
-        @r("GET", "/api/chats")
-        def chats(req):
-            uid = req.user["id"]
-            rows = self.db.all(
-                "SELECT c.* FROM chats c JOIN chat_members m ON m.chat_id = c.id WHERE m.user_id = ?", (uid,)
-            )
-            result = []
-            for chat in rows:
-                data = self.serialize_chat(chat, uid)
-                # пустые личные чаты показываем только тому, кто их создал
-                if (chat["type"] == "private" and not data["is_saved"] and not data["last_message"]
-                        and chat["created_by"] != uid):
-                    continue
-                result.append(data)
-            result.sort(key=lambda c: (c["last_message"]["id"] if c["last_message"] else 0, c["id"]), reverse=True)
-            return result
-
-        @r("GET", "/api/chats/{chat_id}")
-        def chat_info(req, chat_id):
-            return self.serialize_chat(self.require_member(int(chat_id), req.user["id"]), req.user["id"])
-
-        @r("POST", "/api/chats")
-        def create_chat(req):
-            kind = req.body.get("type")
-            if kind == "group":
-                title = str(req.body.get("title", "")).strip()[:64]
-                if not title:
-                    raise HttpError(400, "err.title_required")
-                ids = [int(x) for x in req.body.get("member_ids", [])]
-                chat_id = self.create_group(title, req.user, ids)
-            elif kind == "saved":
-                chat_id = self.get_or_create_private(req.user["id"], req.user["id"])
-            else:
-                other = self.get_user(int(req.body.get("user_id", 0)))
-                if not other:
-                    raise HttpError(404, "err.user_not_found")
-                chat_id = self.get_or_create_private(req.user["id"], other["id"])
-            return self.serialize_chat(self.get_chat(chat_id), req.user["id"])
-
-        @r("PATCH", "/api/chats/{chat_id}")
-        def update_chat(req, chat_id):
-            chat = self.require_member(int(chat_id), req.user["id"])
-            self.require_owner(chat, req.user["id"])
-            if "title" in req.body:
-                title = str(req.body["title"]).strip()[:64]
-                if not title:
-                    raise HttpError(400, "err.title_required")
-                if title != chat["title"]:
-                    self.db.execute("UPDATE chats SET title = ? WHERE id = ?", (title, chat["id"]))
-                    self.system_message(chat["id"], "sys.title_changed", name=req.user["display_name"], title=title)
-            if "avatar_file_id" in req.body:
-                token = None
-                if req.body["avatar_file_id"] is not None:
-                    f = self.own_file(req.body["avatar_file_id"], req.user["id"])
-                    if not IMAGE_MIME.match(f["mime"]):
-                        raise HttpError(400, "err.image_required")
-                    token = f["token"]
-                self.db.execute("UPDATE chats SET avatar = ? WHERE id = ?", (token, chat["id"]))
-                self.system_message(chat["id"], "sys.photo_changed", name=req.user["display_name"])
-            self.notify_chat_update(chat["id"])
-            return self.serialize_chat(self.get_chat(chat["id"]), req.user["id"])
-
-        @r("POST", "/api/chats/{chat_id}/members")
-        def add_member(req, chat_id):
-            chat = self.require_member(int(chat_id), req.user["id"])
-            if chat["type"] != "group":
-                raise HttpError(400, "err.group_only")
-            user = self.get_user(int(req.body.get("user_id", 0)))
-            if not user:
-                raise HttpError(404, "err.user_not_found")
-            if self.is_member(chat["id"], user["id"]):
-                raise HttpError(409, "err.already_member")
-            last = self.db.one("SELECT MAX(id) AS id FROM messages WHERE chat_id = ?", (chat["id"],))["id"] or 0
-            self.db.execute("INSERT INTO chat_members (chat_id, user_id, last_read_id) VALUES (?, ?, ?)",
-                            (chat["id"], user["id"], last))
-            self.system_message(chat["id"], "sys.member_added", name=req.user["display_name"], target=user["display_name"])
-            self.hub.send(user["id"], "chat:new", {"chat_id": chat["id"]})
-            self.notify_chat_update(chat["id"])
-            self.plugins.emit("chat:member_added", chat["id"], user)
-            return {"ok": True}
-
-        @r("DELETE", "/api/chats/{chat_id}/members/{user_id}")
-        def remove_member(req, chat_id, user_id):
-            chat = self.require_member(int(chat_id), req.user["id"])
-            self.require_owner(chat, req.user["id"])
-            user = self.get_user(int(user_id))
-            if not user or not self.is_member(chat["id"], user["id"]) or user["id"] == req.user["id"]:
-                raise HttpError(400, "err.cannot_remove")
-            self.db.execute("DELETE FROM chat_members WHERE chat_id = ? AND user_id = ?", (chat["id"], user["id"]))
-            self.system_message(chat["id"], "sys.member_removed", name=req.user["display_name"], target=user["display_name"])
-            self.hub.send(user["id"], "chat:removed", {"chat_id": chat["id"]})
-            self.notify_chat_update(chat["id"])
-            return {"ok": True}
-
-        @r("POST", "/api/chats/{chat_id}/leave")
-        def leave(req, chat_id):
-            chat = self.require_member(int(chat_id), req.user["id"])
-            if chat["type"] != "group":
-                raise HttpError(400, "err.cannot_leave_private")
-            self.db.execute("DELETE FROM chat_members WHERE chat_id = ? AND user_id = ?", (chat["id"], req.user["id"]))
-            self.system_message(chat["id"], "sys.member_left", name=req.user["display_name"])
-            self.hub.send(req.user["id"], "chat:removed", {"chat_id": chat["id"]})
-            self.notify_chat_update(chat["id"])
-            return {"ok": True}
-
-        @r("POST", "/api/chats/{chat_id}/mute")
-        def mute(req, chat_id):
-            chat = self.require_member(int(chat_id), req.user["id"])
-            self.db.execute("UPDATE chat_members SET muted = ? WHERE chat_id = ? AND user_id = ?",
-                            (int(bool(req.body.get("muted"))), chat["id"], req.user["id"]))
-            return {"ok": True}
-
-        @r("POST", "/api/chats/{chat_id}/read")
-        def read(req, chat_id):
-            chat = self.require_member(int(chat_id), req.user["id"])
-            message_id = int(req.body.get("message_id", 0))
-            self.db.execute(
-                "UPDATE chat_members SET last_read_id = MAX(last_read_id, ?) WHERE chat_id = ? AND user_id = ?",
-                (message_id, chat["id"], req.user["id"]),
-            )
-            self.emit_to_chat(chat["id"], "read",
-                              {"chat_id": chat["id"], "user_id": req.user["id"], "message_id": message_id})
-            return {"ok": True}
-
-        @r("POST", "/api/chats/{chat_id}/pin")
-        def pin(req, chat_id):
-            chat = self.require_member(int(chat_id), req.user["id"])
-            message_id = req.body.get("message_id")
-            if message_id is not None:
-                row = self.db.one("SELECT * FROM messages WHERE id = ? AND chat_id = ? AND deleted = 0",
-                                  (int(message_id), chat["id"]))
-                if not row:
-                    raise HttpError(404, "err.message_not_found")
-                self.db.execute("UPDATE chats SET pinned_message_id = ? WHERE id = ?", (row["id"], chat["id"]))
-                if row["text"]:
-                    self.system_message(chat["id"], "sys.pinned", name=req.user["display_name"], snippet=row["text"][:40])
-                else:
-                    self.system_message(chat["id"], "sys.pinned_media", name=req.user["display_name"])
-            else:
-                self.db.execute("UPDATE chats SET pinned_message_id = NULL WHERE id = ?", (chat["id"],))
-            self.notify_chat_update(chat["id"])
-            return {"ok": True}
-
-        @r("POST", "/api/chats/{chat_id}/typing")
-        def typing(req, chat_id):
-            self.require_member(int(chat_id), req.user["id"])
-            action = "recording" if req.body.get("action") == "recording" else "typing"
-            others = [u for u in self.member_ids(int(chat_id)) if u != req.user["id"]]
-            self.hub.send_many(others, "typing",
-                               {"chat_id": int(chat_id), "user": self.user_public(req.user), "action": action})
-            return {"ok": True}
-
-        # ---------------------------------------------------- сообщения
-        @r("GET", "/api/chats/{chat_id}/messages")
-        def history(req, chat_id):
-            cid = int(chat_id)
-            self.require_member(cid, req.user["id"])
-            limit = min(int(req.query.get("limit", 50)), 200)
-            base = "SELECT * FROM messages WHERE chat_id = ? AND deleted = 0"
-            if "around" in req.query:
-                a = int(req.query["around"])
-                older = self.db.all(base + " AND id <= ? ORDER BY id DESC LIMIT 30", (cid, a))
-                newer = self.db.all(base + " AND id > ? ORDER BY id ASC LIMIT 30", (cid, a))
-                rows = list(reversed(older)) + newer
-            elif "after" in req.query:
-                rows = self.db.all(base + " AND id > ? ORDER BY id ASC LIMIT ?", (cid, int(req.query["after"]), limit))
-            else:
-                before = int(req.query.get("before", 2**62))
-                rows = list(reversed(self.db.all(base + " AND id < ? ORDER BY id DESC LIMIT ?", (cid, before, limit))))
-            return [self.serialize_message(m) for m in rows]
-
-        @r("GET", "/api/chats/{chat_id}/search")
-        def search(req, chat_id):
-            self.require_member(int(chat_id), req.user["id"])
-            q = req.query.get("q", "").strip()
-            if not q:
-                return []
-            rows = self.db.all(
-                """SELECT * FROM messages WHERE chat_id = ? AND deleted = 0 AND type != 'system'
-                   AND text LIKE ? ORDER BY id DESC LIMIT 50""",
-                (int(chat_id), f"%{q}%"),
-            )
-            return [self.serialize_message(m) for m in rows]
-
-        @r("POST", "/api/chats/{chat_id}/messages")
-        def send(req, chat_id):
-            cid = int(chat_id)
-            self.require_member(cid, req.user["id"])
-            b = req.body
-            kind, meta = "text", {}
-            if b.get("file_id"):
-                f = self.own_file(b["file_id"], req.user["id"])
-                meta["file"] = self.file_public(f)
-                if b.get("type") == "voice":
-                    if not f["mime"].startswith("audio/"):
-                        raise HttpError(400, "err.voice_audio")
-                    kind = "voice"
-                    meta["file"]["duration"] = max(0.0, min(float(b.get("duration") or 0), 3600.0))
-                elif IMAGE_MIME.match(f["mime"]):
-                    kind = "image"
-                elif VIDEO_MIME.match(f["mime"]):
-                    kind = "video"
-                else:
-                    kind = "file"
-            return self.post_message(cid, req.user["id"], str(b.get("text", "")), type=kind, meta=meta,
-                                     reply_to=b.get("reply_to"))
-
-        @r("PATCH", "/api/messages/{message_id}")
-        def edit(req, message_id):
-            row = self.db.one("SELECT * FROM messages WHERE id = ? AND deleted = 0", (int(message_id),))
-            if not row or row["user_id"] != req.user["id"] or row["type"] in ("system", "voice"):
-                raise HttpError(404, "err.cannot_edit")
-            text = str(req.body.get("text", "")).strip()
-            if not text and row["type"] == "text":
-                raise HttpError(400, "err.empty_message")
-            if len(text) > MAX_TEXT:
-                raise HttpError(400, "err.too_long", max=MAX_TEXT)
-            draft = {"chat_id": row["chat_id"], "user_id": row["user_id"], "text": text, "type": row["type"],
-                     "meta": json.loads(row["meta"] or "{}"), "editing": True}
-            draft = self.plugins.filter("message:before", draft, blockable=True)
-            if draft is None:
-                raise HttpError(400, "err.blocked")
-            self.db.execute("UPDATE messages SET text = ?, edited_at = ? WHERE id = ?",
-                            (draft["text"], time.time(), row["id"]))
-            self.refresh_message(row["id"])
-            msg = self.serialize_message(self.db.one("SELECT * FROM messages WHERE id = ?", (row["id"],)))
-            self.plugins.emit("message:edited", msg)
-            return msg
-
-        @r("DELETE", "/api/messages/{message_id}")
-        def delete(req, message_id):
-            row = self.db.one("SELECT * FROM messages WHERE id = ? AND deleted = 0", (int(message_id),))
-            if not row or not self.is_member(row["chat_id"], req.user["id"]):
-                raise HttpError(404, "err.message_not_found")
-            chat = self.get_chat(row["chat_id"])
-            is_group_owner = chat["type"] == "group" and chat["created_by"] == req.user["id"]
-            if row["user_id"] != req.user["id"] and not is_group_owner:
-                raise HttpError(403, "err.delete_own")
-            self.db.execute("UPDATE messages SET deleted = 1 WHERE id = ?", (row["id"],))
-            if chat.get("pinned_message_id") == row["id"]:
-                self.db.execute("UPDATE chats SET pinned_message_id = NULL WHERE id = ?", (chat["id"],))
-                self.notify_chat_update(chat["id"])
-            self.emit_to_chat(row["chat_id"], "message:deleted", {"id": row["id"], "chat_id": row["chat_id"]})
+    def erase_message(self, row):
+        """Стереть сообщение насовсем: строку в базе и его файл, если он больше нигде не нужен."""
+        files = [r["file_id"] for r in self.db.all("SELECT file_id FROM message_files WHERE message_id = ?",
+                                                   (row["id"],))]
+        with self.db.tx() as db:
+            db.execute("DELETE FROM messages WHERE id = ?", (row["id"],))
+            unpinned = db.execute("UPDATE chats SET pinned_message_id = NULL WHERE id = ? AND pinned_message_id = ?",
+                                  (row["chat_id"], row["id"])).rowcount
+        self._erase_if_unused(files)
+        if unpinned:
+            self.notify_chat_update(row["chat_id"])
+        self.emit_to_chat(row["chat_id"], "message:deleted", {"id": row["id"], "chat_id": row["chat_id"]})
+        if row["type"] != "secret":
             self.plugins.emit("message:deleted", row)
-            return {"ok": True}
 
-        @r("POST", "/api/messages/{message_id}/forward")
-        def forward(req, message_id):
-            row = self.db.one("SELECT * FROM messages WHERE id = ? AND deleted = 0", (int(message_id),))
-            if not row or row["type"] == "system" or not self.is_member(row["chat_id"], req.user["id"]):
-                raise HttpError(404, "err.message_not_found")
-            target = int(req.body.get("chat_id", 0))
-            self.require_member(target, req.user["id"])
-            sender = self.get_user(row["user_id"]) if row["user_id"] else None
-            origin = row["forwarded_from"] or (sender["display_name"] if sender else "")
-            return self.post_message(target, req.user["id"], row["text"], type=row["type"],
-                                     meta=json.loads(row["meta"] or "{}"), forwarded_from=origin)
+    # ================================================================ уборка
+    def start_janitor(self):
+        threading.Thread(target=self._janitor, daemon=True, name="janitor").start()
 
+    def stop(self):
+        self._stop.set()
 
-class Handler(BaseHTTPRequestHandler):
-    app: Messenger = None
-    server_version = "BaseMessenger/2.0"
-
-    def log_message(self, fmt, *args):
-        pass
-
-    def do_GET(self):
-        self.dispatch("GET")
-
-    def do_POST(self):
-        self.dispatch("POST")
-
-    def do_PUT(self):
-        self.dispatch("PUT")
-
-    def do_PATCH(self):
-        self.dispatch("PATCH")
-
-    def do_DELETE(self):
-        self.dispatch("DELETE")
-
-    # ------------------------------------------------------------
-    def send_json(self, status, data):
-        body = json.dumps(data, ensure_ascii=False).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-    def read_raw(self, limit):
-        length = int(self.headers.get("Content-Length") or 0)
-        if length > limit:
-            # дочитываем, чтобы клиент получил ответ, а не обрыв соединения
-            remaining = length
-            while remaining > 0:
-                chunk = self.rfile.read(min(remaining, 65536))
-                if not chunk:
-                    break
-                remaining -= len(chunk)
-            raise HttpError(413, "err.file_too_big", mb=limit // 1024 // 1024)
-        return self.rfile.read(length) if length else b""
-
-    def read_json(self):
-        data = self.read_raw(MAX_JSON)
-        if not data:
-            return {}
-        try:
-            parsed = json.loads(data.decode("utf-8"))
-        except ValueError:
-            raise HttpError(400, "err.bad_json")
-        return parsed if isinstance(parsed, dict) else {}
-
-    def dispatch(self, method):
-        url = urlparse(self.path)
-        path = url.path
-        query = {k: v[0] for k, v in parse_qs(url.query).items()}
-        i18n.set_lang(i18n.pick(self.headers.get("X-Lang") or self.headers.get("Accept-Language")))
-
-        if method == "GET" and path == "/api/events":
-            return self.sse(query.get("token"))
-        if method == "GET" and path.startswith("/files/"):
-            return self.serve_file(path[len("/files/"):])
-
-        for m, rx, fn, auth, raw in self.app.routes:
-            if m != method:
-                continue
-            match = rx.fullmatch(path)
-            if not match:
-                continue
+    def _janitor(self):
+        next_hourly = 0
+        while not self._stop.wait(2):
             try:
-                token = (self.headers.get("Authorization") or "").removeprefix("Bearer ").strip()
-                user = self.app.user_by_token(token)
-                if auth and not user:
-                    raise HttpError(401, "err.auth_required")
-                body, raw_data = ({}, self.read_raw(MAX_UPLOAD)) if raw else (self.read_json(), None)
-                req = Request(method, path, query, body, user, match.groupdict(), self.headers, raw_data, token)
-                result = fn(req, **match.groupdict())
-                status, data = result if isinstance(result, tuple) else (200, result)
-                self.send_json(status, data)
-            except HttpError as e:
-                self.send_json(e.status, {"error": e.message})
-            except PluginError as e:
-                self.send_json(400, {"error": i18n.t(str(e))})
-            except (ValueError, TypeError) as e:
-                self.send_json(400, {"error": i18n.t("err.bad_data", detail=e)})
+                self.erase_expired()
+                if time.time() >= next_hourly:
+                    next_hourly = time.time() + 3600
+                    self.hourly()
+            except sqlite3.ProgrammingError:
+                return                       # база закрыта: сервер останавливается
             except Exception:
                 traceback.print_exc()
-                self.send_json(500, {"error": i18n.t("err.internal")})
-            return
 
-        if method == "GET" and not path.startswith("/api/"):
-            return self.serve_static(path)
-        self.send_json(404, {"error": i18n.t("err.not_found")})
+    def erase_expired(self):
+        for row in self.db.all("SELECT * FROM messages WHERE expires_at IS NOT NULL AND expires_at <= ? LIMIT 500",
+                               (time.time(),)):
+            self.erase_message(row)
 
-    def serve_static(self, path):
-        if path.startswith("/plugins/"):
-            name = path[len("/plugins/"):]
-            allowed = self.app.plugins.client_scripts + self.app.plugins.client_styles
-            if name not in allowed:
-                return self.send_json(404, {"error": i18n.t("err.not_found")})
-            file_path = os.path.join(PLUGINS_DIR, name)
-        else:
-            rel = "index.html" if path in ("", "/") else path.lstrip("/")
-            file_path = os.path.realpath(os.path.join(STATIC_DIR, rel))
-            if not file_path.startswith(os.path.realpath(STATIC_DIR) + os.sep):
-                return self.send_json(404, {"error": i18n.t("err.not_found")})
-        if not os.path.isfile(file_path):
-            return self.send_json(404, {"error": i18n.t("err.not_found")})
-        with open(file_path, "rb") as f:
-            body = f.read()
-        self.send_response(200)
-        self.send_header("Content-Type", CONTENT_TYPES.get(os.path.splitext(file_path)[1], "application/octet-stream"))
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-cache")
-        self.end_headers()
-        self.wfile.write(body)
-
-    def serve_file(self, token):
-        """Отдать загруженный файл. Ссылка содержит случайный токен; поддерживается Range (перемотка аудио/видео)."""
-        f = self.app.db.one("SELECT * FROM files WHERE token = ?", (token,)) if TOKEN_RE.match(token) else None
-        path = os.path.join(self.app.upload_dir, token) if f else None
-        if not f or not os.path.isfile(path):
-            return self.send_json(404, {"error": i18n.t("err.file_not_found")})
-        size = os.path.getsize(path)
-        start, end, status = 0, size - 1, 200
-        rng = self.headers.get("Range")
-        if rng:
-            m = re.match(r"bytes=(\d*)-(\d*)$", rng.strip())
-            if m and (m.group(1) or m.group(2)):
-                if m.group(1):
-                    start = int(m.group(1))
-                    end = min(int(m.group(2)), size - 1) if m.group(2) else size - 1
-                else:
-                    start = max(0, size - int(m.group(2)))
-                status = 206
-            if start > end or start >= size:
-                self.send_response(416)
-                self.send_header("Content-Range", f"bytes */{size}")
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-                return
-        inline = bool(INLINE_MIME.match(f["mime"]))
-        self.send_response(status)
-        self.send_header("Content-Type", f["mime"] if inline else "application/octet-stream")
-        self.send_header("Content-Length", str(end - start + 1))
-        self.send_header("Accept-Ranges", "bytes")
-        if status == 206:
-            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
-        self.send_header("Content-Disposition",
-                         f"{'inline' if inline else 'attachment'}; filename*=UTF-8''{quote(f['name'])}")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Cache-Control", "private, max-age=31536000, immutable")
-        self.end_headers()
-        try:
-            with open(path, "rb") as fh:
-                fh.seek(start)
-                remaining = end - start + 1
-                while remaining > 0:
-                    chunk = fh.read(min(65536, remaining))
-                    if not chunk:
-                        break
-                    self.wfile.write(chunk)
-                    remaining -= len(chunk)
-        except OSError:
-            pass
-
-    def sse(self, token):
-        user = self.app.user_by_token(token)
-        if not user:
-            return self.send_json(401, {"error": i18n.t("err.auth_required")})
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-        self.send_header("Cache-Control", "no-cache")
-        self.send_header("X-Accel-Buffering", "no")
-        self.end_headers()
-        q, became_online = self.app.hub.subscribe(user["id"])
-        if became_online:
-            self.app.set_presence(user["id"], True)
-        try:
-            self.wfile.write(b": connected\n\n")
-            self.wfile.flush()
-            while True:
-                try:
-                    event, data = q.get(timeout=15)
-                except queue.Empty:
-                    self.wfile.write(b": ping\n\n")
-                    self.wfile.flush()
-                    continue
-                payload = json.dumps({"event": event, "data": data}, ensure_ascii=False)
-                self.wfile.write(f"data: {payload}\n\n".encode("utf-8"))
-                self.wfile.flush()
-        except OSError:
-            pass
-        finally:
-            if self.app.hub.unsubscribe(user["id"], q):
-                self.app.set_presence(user["id"], False)
-
-
-def create_server(host, port, data_dir):
-    i18n.load()
-    os.makedirs(data_dir, exist_ok=True)
-    app = Messenger(os.path.join(data_dir, "messenger.db"), os.path.join(data_dir, "uploads"))
-
-    # встроенная команда /help — список всех команд, включая команды плагинов
-    def help_cmd(ctx):
-        lines = [i18n.t("sys.help_title")]
-        for name, c in sorted(app.plugins.commands.items()):
-            desc = i18n.t(f"cmd.{name}")
-            desc = c["description"] if desc == f"cmd.{name}" else desc
-            lines.append(f"/{name} — {desc}" if desc else f"/{name}")
-        return "\n".join(lines)
-
-    app.plugins.commands["help"] = {"fn": help_cmd, "description": "Commands list", "plugin": "core"}
-    app.plugins.load_all(PLUGINS_DIR)
-
-    Handler.app = app
-    server = ThreadingHTTPServer((host, port), Handler)
-    server.daemon_threads = True
-    return app, server
+    def hourly(self):
+        from .auth import SESSION_IDLE
+        now = time.time()
+        for s in self.db.all("SELECT id, user_id FROM auth_sessions WHERE last_active < ?", (now - SESSION_IDLE,)):
+            self.end_sessions(s["user_id"], only=s["id"])
+        self.db.execute("DELETE FROM security_events WHERE created_at < ?", (now - 90 * 86400,))
+        for s in self.db.all(      # устройство исчезло в обход end_sessions (например, через manage.py)
+                """SELECT chat_id FROM secret_chats WHERE initiator_sid NOT IN (SELECT id FROM auth_sessions)
+                   OR (peer_sid IS NOT NULL AND peer_sid NOT IN (SELECT id FROM auth_sessions))"""):
+            self.delete_chat(s["chat_id"])
+        self.collect_files(older_than=86400)
+        self.limits.prune()
+        for u in self.db.all(
+                """SELECT id FROM users u WHERE is_bot = 0 AND deleted = 0 AND delete_after_days > 0
+                   AND MAX(u.created_at, COALESCE(u.last_seen, 0), COALESCE(
+                       (SELECT MAX(s.last_active) FROM auth_sessions s WHERE s.user_id = u.id), 0))
+                       < ? - delete_after_days * 86400.0""", (now,)):
+            self.delete_account(u["id"])

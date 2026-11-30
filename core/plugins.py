@@ -8,7 +8,6 @@
 """
 import importlib.util
 import os
-import secrets
 import traceback
 
 from . import i18n
@@ -121,22 +120,28 @@ class PluginAPI:
 
     def error(self, status, message):
         """raise api.error(404, 'ключ.перевода' или 'текст') внутри своего эндпоинта."""
-        from .app import HttpError
+        from .errors import HttpError
         return HttpError(status, message)
 
     # --- действия ------------------------------------------------------
     def create_bot(self, username, display_name):
         """Создать (или найти) пользователя-бота. Возвращает dict пользователя."""
-        user = self.db.one("SELECT * FROM users WHERE username = ?", (username,))
-        if user:
-            return user
-        return self.app.create_user(username, secrets.token_hex(16), display_name, is_bot=True)
+        # если имя занял человек, берём другое: его аккаунт не должен стать ботом
+        for name in (username, f"{username}_bot", f"{username}_plugin_bot"):
+            user = self.db.one("SELECT * FROM users WHERE username = ?", (name,))
+            if not user:
+                return self.app.create_user(name, None, display_name, is_bot=True)
+            if user["is_bot"] and user["id"] != self.app.service_bot["id"]:
+                return user
+        raise RuntimeError(f"имя бота {username} занято")
 
     def get_user(self, user_id):
         return self.app.get_user(user_id)
 
     def is_member(self, chat_id, user_id):
-        return self.app.is_member(chat_id, user_id)
+        """Участник ли. Секретные чаты для плагинов не существуют."""
+        chat = self.app.get_chat(chat_id)
+        return bool(chat) and not chat["secret"] and self.app.is_member(chat_id, user_id)
 
     def open_private_chat(self, user_a, user_b):
         """Найти или создать личный чат между двумя пользователями. Возвращает chat_id."""

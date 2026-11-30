@@ -1,0 +1,6 @@
+.git
+.github
+.claude
+data
+tests
+**/__pycache__

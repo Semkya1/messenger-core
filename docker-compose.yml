@@ -1,0 +1,28 @@
+# Запуск с автоматическим HTTPS:  DOMAIN=chat.example.com docker compose up -d
+services:
+  messenger:
+    build: .
+    restart: unless-stopped
+    environment:
+      ALLOWED_HOSTS: ${DOMAIN:?set DOMAIN}
+      REGISTRATION: ${REGISTRATION:-open}
+      INVITE_CODE: ${INVITE_CODE:-}
+    volumes: [data:/data]
+    # порт наружу не открыт: сюда попадает только Caddy
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 1g
+    pids_limit: 1024
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    environment:
+      DOMAIN: ${DOMAIN:?set DOMAIN}
+    ports: ["80:80", "443:443"]
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy:/data
+volumes:
+  data:
+  caddy:

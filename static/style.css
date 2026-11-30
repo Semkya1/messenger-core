@@ -188,6 +188,14 @@ select { font: inherit; border: 1px solid var(--border); border-radius: 8px; pad
 .command-hints div:hover, .command-hints div.sel { background: var(--hover); }
 .command-hints b { color: var(--accent); }
 
+.chat-banner { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 10px; background: var(--panel); border-radius: 12px; padding: 12px; text-align: center; font-size: 14px; }
+.secret-title { color: #2e9e4f; }
+.item.active .secret-title { color: #fff; }
+.column { display: flex; flex-direction: column; gap: 10px; margin-top: 8px; }
+.menu-row { display: flex; justify-content: space-between; gap: 10px; background: none; color: var(--text); text-align: left; padding: 8px 4px; }
+.menu-row:hover { background: var(--hover); }
+.secret-code { background: var(--panel-2); border-radius: 8px; padding: 12px; font-size: 15px; white-space: pre-wrap; text-align: center; word-break: break-word; user-select: all; }
+
 /* ---------- меню, модалка, лайтбокс ---------- */
 .context-menu { position: fixed; z-index: 40; background: var(--panel); border-radius: 10px; box-shadow: var(--shadow); padding: 4px; min-width: 190px; }
 .context-menu button { display: block; width: 100%; text-align: left; background: none; color: var(--text); padding: 8px 12px; border-radius: 6px; }

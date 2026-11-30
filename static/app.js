@@ -2,7 +2,7 @@
 (() => {
   const $ = (id) => document.getElementById(id);
   const state = {
-    token: localStorage.getItem('token'),
+    session: null,       // {authenticated, locked, registration}
     me: null,
     config: { commands: [], client_scripts: [], client_styles: [], max_upload: 25 * 1024 * 1024 },
     chats: [],
@@ -29,6 +29,11 @@
   const hasT = (key) => key in strings;
   // Тексты системных сообщений хранятся ключом — каждый видит их на своём языке
   const sysText = (msg) => (msg.meta?.i18n ? t(msg.meta.i18n, msg.meta.params) : msg.text);
+  // Текст для показа: секретный — расшифрованный, служебный (только от бота) — переведённый
+  const msgText = (msg) => (msg.type === 'secret' ? (msg.plain ? msg.plain.text : t('secret.undecryptable'))
+    : msg.sender?.is_bot ? sysText(msg) : msg.text);
+  const userName = (u) => (!u ? '' : u.is_deleted ? t('user.deleted') : u.display_name);
+  const chatName = (c) => (c.is_saved ? t('chat.saved') : c.peer ? userName(c.peer) : c.title);
   const cmdDescription = (c) => (hasT('cmd.' + c.name) ? t('cmd.' + c.name) : c.description);
 
   function applyStatic(root = document) {
@@ -68,12 +73,14 @@
   async function api(method, path, body) {
     const res = await fetch(path, {
       method,
-      headers: { 'Content-Type': 'application/json', 'X-Lang': state.lang, ...(state.token ? { Authorization: 'Bearer ' + state.token } : {}) },
+      headers: { 'Content-Type': 'application/json', 'X-Lang': state.lang, 'X-Requested-With': 'messenger' },
+      credentials: 'same-origin',
       body: body ? JSON.stringify(body) : undefined,
     });
     const data = await res.json().catch(() => ({}));
-    if (res.status === 401 && state.me) logout(true);
-    if (!res.ok) throw new Error(data.error || res.statusText);
+    if (res.status === 423) showLock();
+    else if (res.status === 401 && state.me) sessionEnded();
+    if (!res.ok) throw Object.assign(new Error(data.error || res.statusText), { status: res.status, data });
     return data;
   }
 
@@ -84,8 +91,8 @@
     const res = await fetch('/api/upload', {
       method: 'POST',
       headers: {
-        Authorization: 'Bearer ' + state.token,
         'X-Lang': state.lang,
+        'X-Requested-With': 'messenger',
         'Content-Type': file.type || 'application/octet-stream',
         'X-File-Name': encodeURIComponent(file.name || 'file'),
       },
@@ -100,6 +107,7 @@
     const node = document.createElement(tag);
     for (const [k, v] of Object.entries(attrs)) {
       if (k === 'class') node.className = v;
+      else if (k === 'style') node.style.cssText = v;   // атрибут style запрещён CSP
       else if (k.startsWith('on')) node.addEventListener(k.slice(2), v);
       else if (v !== undefined && v !== null && v !== false) node.setAttribute(k, v);
     }
@@ -118,10 +126,10 @@
     }
     return a;
   }
-  const chatAvatar = (chat, size) => avatar(chat.title, chat.type === 'private' ? chat.peer?.id : -chat.id, {
+  const chatAvatar = (chat, size) => avatar(chatName(chat), chat.type === 'private' ? chat.peer?.id : -chat.id, {
     size, url: chat.avatar, saved: chat.is_saved, online: chat.type === 'private' && !chat.is_saved && chat.peer?.online,
   });
-  const userAvatar = (u, size) => avatar(u.display_name, u.id, { size, url: u.avatar, online: u.online });
+  const userAvatar = (u, size) => avatar(userName(u), u.id, { size, url: u.avatar, online: u.online });
 
   const sameDay = (a, b) => a.toDateString() === b.toDateString();
   function fmtTime(ts) {
@@ -149,6 +157,8 @@
   function lastSeenText(u) {
     if (!u) return '';
     if (u.is_bot) return t('status.bot');
+    if (u.is_deleted) return t('user.deleted');
+    if (u.last_seen_hidden) return t('status.recently');
     if (u.online) return t('status.online');
     if (!u.last_seen) return t('status.long_ago');
     const d = new Date(u.last_seen * 1000);
@@ -159,13 +169,14 @@
   function previewText(msg) {
     if (!msg) return '';
     if (msg.type === 'system') return sysText(msg);
+    if (msg.type === 'secret') return '🔒 ' + t('secret.message');
     const f = msg.meta?.file;
     const prefix = {
       voice: '🎤 ' + t('media.voice'), image: '🖼 ' + t('media.photo'), video: '🎬 ' + t('media.video'),
       file: '📎 ' + (f?.name || t('media.file')),
     }[msg.type];
     if (prefix) return msg.text ? prefix.split(' ')[0] + ' ' + msg.text : prefix;
-    return msg.text;
+    return msgText(msg);
   }
 
   // Текст со ссылками (без innerHTML — безопасно)
@@ -240,6 +251,8 @@
     e.preventDefault();
     registerMode = !registerMode;
     $('auth-display').classList.toggle('hidden', !registerMode);
+    $('auth-invite').classList.toggle('hidden', !registerMode || state.session?.registration !== 'invite');
+    $('auth-code').classList.add('hidden');
     $('auth-submit').textContent = registerMode ? t('auth.register') : t('auth.login');
     $('auth-toggle').textContent = registerMode ? t('auth.to_login') : t('auth.to_register');
     $('auth-error').textContent = '';
@@ -249,32 +262,84 @@
     e.preventDefault();
     try {
       const body = { username: $('auth-username').value.trim(), password: $('auth-password').value };
-      if (registerMode) body.display_name = $('auth-display').value.trim();
-      const res = await api('POST', registerMode ? '/api/register' : '/api/login', body);
-      state.token = res.token;
-      localStorage.setItem('token', res.token);
+      if (registerMode) {
+        body.display_name = $('auth-display').value.trim();
+        body.invite = $('auth-invite').value;
+      } else if ($('auth-code').value) body.code = $('auth-code').value;
+      await api('POST', registerMode ? '/api/register' : '/api/login', body);
+      $('auth-password').value = $('auth-code').value = '';
       await start();
     } catch (err) {
       $('auth-error').textContent = err.message;
+      if (err.data?.code_required) { $('auth-code').classList.remove('hidden'); $('auth-code').focus(); }
     }
   };
 
-  async function logout(silent) {
-    if (!silent) { try { await api('POST', '/api/logout'); } catch {} }
-    localStorage.removeItem('token');
+  /** Чужих ключей и данных в браузере не остаётся. */
+  async function wipeLocal() {
+    try { if (state.me && SecretChats.available()) await SecretChats.wipe(state.me.id); } catch {}
+  }
+  async function logout() {
+    try { await api('POST', '/api/logout'); } catch (e) { if (e.status !== 401) return toast(e.message); }
+    await wipeLocal();
     location.reload();
   }
+  async function sessionEnded() {
+    state.es?.close();
+    await wipeLocal();
+    state.me = null;
+    location.reload();
+  }
+
+  // ---------------------------------------------------------------- код-пароль
+  function showLock() {
+    if (!$('lock').classList.contains('hidden')) return;
+    state.es?.close();
+    closeChat();
+    state.chats = [];
+    state.messages = [];
+    $('messages').replaceChildren();
+    $('chat-list').replaceChildren();
+    closeModal();
+    $('lightbox').classList.add('hidden');
+    document.title = t('app.name');
+    $('main').classList.add('hidden');
+    $('auth').classList.add('hidden');
+    $('lock').classList.remove('hidden');
+    $('lock-code').value = $('lock-error').textContent = '';
+    $('lock-code').focus();
+  }
+  $('lock-form').onsubmit = async (e) => {
+    e.preventDefault();
+    try {
+      await api('POST', '/api/unlock', { passcode: $('lock-code').value });
+      location.reload();
+    } catch (err) {
+      $('lock-code').value = '';
+      $('lock-error').textContent = err.message;
+      if (err.status === 401) sessionEnded();
+    }
+  };
+  $('lock-logout').onclick = (e) => { e.preventDefault(); logout(); };
+  async function lockNow() {
+    try { await api('POST', '/api/lock'); showLock(); } catch (e) { toast(e.message); }
+  }
+  let lastInput = Date.now();
+  for (const ev of ['pointerdown', 'keydown', 'pointermove']) document.addEventListener(ev, () => { lastInput = Date.now(); }, { passive: true });
+  setInterval(() => {
+    if (state.me?.auto_lock && state.me.has_passcode && $('lock').classList.contains('hidden')
+      && Date.now() - lastInput > state.me.auto_lock * 1000) lockNow();
+  }, 5000);
 
   // ================================================================ старт
   async function start() {
     try {
       state.me = await api('GET', '/api/me');
-    } catch {
-      localStorage.removeItem('token');
-      state.token = null;
-      $('auth').classList.remove('hidden');
+    } catch (e) {
+      if (e.status !== 423) $('auth').classList.remove('hidden');
       return;
     }
+    localStorage.removeItem('token');      // остался от старых версий
     $('auth').classList.add('hidden');
     $('main').classList.remove('hidden');
     renderMe();
@@ -305,24 +370,40 @@
   }
 
   // ================================================================ realtime
+  let eventQueue = Promise.resolve();
   function connectEvents() {
     if (state.es) state.es.close();
-    const es = new EventSource('/api/events?token=' + encodeURIComponent(state.token));
+    const es = new EventSource('/api/events');
     state.es = es;
     es.onmessage = (e) => {
       const { event, data } = JSON.parse(e.data);
-      handleEvent(event, data);
-      emit(event, data);
+      // по очереди: расшифровка асинхронная, а порядок сообщений важен
+      eventQueue = eventQueue.then(() => handleEvent(event, data)).catch((err) => console.error(err));
+      if (data?.type !== 'secret') emit(event, data);
+    };
+    // поток закрывается, когда сессию завершили или заблокировали
+    es.onerror = () => {
+      if (es.readyState !== EventSource.CLOSED || state.es !== es) return;
+      setTimeout(async () => {
+        if (state.es !== es || !state.me) return;
+        try {
+          const ses = await api('GET', '/api/session');
+          if (ses.locked) showLock();
+          else if (!ses.authenticated) sessionEnded();
+          else connectEvents();
+        } catch { es.onerror(); }
+      }, 2000);
     };
     // EventSource сам переподключается; после переподключения обновим данные
     es.onopen = () => { if (state.chats.length) loadChats(); };
   }
 
-  function handleEvent(event, data) {
+  async function handleEvent(event, data) {
     const chat = state.chats.find((c) => c.id === data.chat_id);
     switch (event) {
       case 'message:new': {
-        if (!chat) { loadChats(); return; }
+        if (!chat) { await loadChats(); return; }
+        await decryptAll([data]);
         chat.last_message = data;
         state.chats.sort((a, b) => (b.last_message?.id || 0) - (a.last_message?.id || 0));
         const mine = data.sender?.id === state.me.id;
@@ -345,6 +426,7 @@
         break;
       }
       case 'message:update': {
+        await decryptAll([data]);
         const i = state.messages.findIndex((m) => m.id === data.id);
         if (i >= 0) { state.messages[i] = data; replaceMessage(data); }
         if (chat?.last_message?.id === data.id) { chat.last_message = data; renderChats(); }
@@ -356,7 +438,7 @@
           state.messages = state.messages.filter((m) => m.id !== data.id);
           renderMessages(false);
         }
-        loadChats();
+        await loadChats();
         break;
       }
       case 'read': {
@@ -370,10 +452,11 @@
       }
       case 'chat:new':
       case 'chat:update':
-        loadChats();
+        await loadChats();
         break;
       case 'chat:removed':
         state.chats = state.chats.filter((c) => c.id !== data.chat_id);
+        if (chat?.secret) SecretChats.forget(state.me.id, chat.id).catch(() => {});
         if (state.current?.id === data.chat_id) closeChat();
         renderChats();
         break;
@@ -386,11 +469,11 @@
         renderHeader();
         break;
       case 'user:update':
-        if (data.id === state.me.id) { state.me = data; renderMe(); }
-        loadChats();
+        if (data.id === state.me.id) { state.me = { ...state.me, ...data, last_seen_hidden: false }; renderMe(); }
+        await loadChats();
         break;
       case 'typing': {
-        const text = t(data.action === 'recording' ? 'typing.recording' : 'typing.typing', { name: data.user.display_name });
+        const text = t(data.action === 'recording' ? 'typing.recording' : 'typing.typing', { name: userName(data.user) });
         state.typing[data.chat_id] = { text, until: Date.now() + 4000 };
         renderChats();
         renderHeader();
@@ -405,8 +488,8 @@
     if (chat.muted || localStorage.getItem('notify') !== '1') return;
     if (!('Notification' in window) || Notification.permission !== 'granted') return;
     if (!document.hidden && state.current?.id === chat.id) return;
-    const n = new Notification(chat.title, {
-      body: (chat.type === 'group' && msg.sender ? msg.sender.display_name + ': ' : '') + previewText(msg),
+    const n = new Notification(chatName(chat), {
+      body: chat.secret ? t('secret.message') : (chat.type === 'group' && msg.sender ? msg.sender.display_name + ': ' : '') + previewText(msg),
       tag: 'chat-' + chat.id,
       icon: chat.avatar || undefined,
     });
@@ -428,11 +511,21 @@
 
   // ================================================================ список чатов
   async function loadChats() {
-    state.chats = await api('GET', '/api/chats');
+    const list = await api('GET', '/api/chats');
+    state.chats = list;
+    if (SecretChats.available()) {
+      const secret = list.filter((c) => c.secret);
+      for (const c of secret) {
+        try { c.secretState = await SecretChats.activate(state.me.id, c); } catch { c.secretState = 'tampered'; }
+      }
+      SecretChats.prune(state.me.id, secret.map((c) => c.id)).catch(() => {});
+    } else for (const c of list) if (c.secret) c.secretState = 'lost';
     if (state.current) {
       const fresh = state.chats.find((c) => c.id === state.current.id);
+      const before = state.current.secretState;
       if (fresh) state.current = fresh;
       else closeChat();
+      if (fresh?.secret && before !== fresh.secretState) loadLatest().catch(() => {});
     }
     renderChats();
     renderHeader();
@@ -459,15 +552,15 @@
         const who = lm.sender ? (lm.sender.id === state.me.id && !chat.is_saved ? t('chat.you_prefix') : chat.type === 'group' ? lm.sender.display_name + ': ' : '') : '';
         preview = who + previewText(lm);
       }
-      const icon = chat.type === 'group' ? '👥 ' : chat.peer?.is_bot ? '🤖 ' : '';
+      const icon = chat.secret ? '🔒 ' : chat.type === 'group' ? '👥 ' : chat.peer?.is_bot ? '🤖 ' : '';
       const item = el('div', { class: 'item' + (state.current?.id === chat.id ? ' active' : ''), onclick: () => openChat(chat.id) },
         chatAvatar(chat),
         el('div', { class: 'item-body' },
           el('div', { class: 'item-top' },
-            el('span', { class: 'item-title' }, icon + chat.title + (chat.muted ? ' 🔕' : '')),
+            el('span', { class: 'item-title' + (chat.secret ? ' secret-title' : '') }, icon + chatName(chat) + (chat.muted ? ' 🔕' : '')),
             el('span', { class: 'item-time' }, lm ? fmtShort(lm.created_at) : '')),
           el('div', { class: 'item-top' },
-            el('span', { class: 'item-sub' + (typing ? ' accent' : '') }, preview || t('chat.no_messages')),
+            el('span', { class: 'item-sub' + (typing ? ' accent' : '') }, preview || (chat.secret && chat.secretState === 'pending' ? t(chat.secret.initiator ? 'secret.waiting' : 'secret.invited') : t('chat.no_messages'))),
             chat.unread ? el('span', { class: 'badge' + (chat.muted ? ' muted-badge' : '') }, chat.unread) : null)));
       for (const fn of chatDecorators) { try { fn(chat, item); } catch (e) { console.error(e); } }
       list.append(item);
@@ -575,7 +668,7 @@
       const file = await pickFile('image/png,image/jpeg,image/gif,image/webp');
       if (!file) return;
       try {
-        const f = await upload(file);
+        const f = await upload(await cleanImage(file));
         avatarFileId = f.id;
         av.replaceChildren(avatar(me.display_name, me.id, { size: 'big', url: f.url }));
       } catch (e) { toast(e.message); }
@@ -603,16 +696,6 @@
       localStorage.setItem('notify', notifyBox.checked ? '1' : '0');
     };
 
-    const oldPass = el('input', { type: 'password', placeholder: t('settings.current_password'), autocomplete: 'current-password' });
-    const newPass = el('input', { type: 'password', placeholder: t('settings.new_password'), autocomplete: 'new-password' });
-    const changePass = el('button', { class: 'secondary', onclick: async () => {
-      try {
-        await api('POST', '/api/me/password', { old_password: oldPass.value, new_password: newPass.value });
-        oldPass.value = newPass.value = '';
-        toast(t('settings.password_changed'));
-      } catch (e) { toast(e.message); }
-    } }, t('settings.change_password'));
-
     const lang = el('select', {}, state.languages.map((l) => el('option', { value: l.code }, l.name)));
     lang.value = state.lang;
     lang.onchange = () => setLanguage(lang.value);
@@ -626,15 +709,14 @@
       field(t('settings.language'), lang),
       el('label', { class: 'check-item' }, theme, t('settings.dark_theme')),
       el('label', { class: 'check-item' }, notifyBox, t('settings.notifications')),
-      el('div', { class: 'section-title' }, t('settings.security')),
-      oldPass, newPass, changePass,
+      el('button', { class: 'secondary', onclick: openSecurity }, '🛡 ' + t('sec.title')),
       el('div', { class: 'section-title' }, t('settings.account')),
       el('button', { class: 'danger', onclick: () => logout() }, t('settings.logout')));
 
     modal(t('settings.title'), body, async () => {
       const patch = { display_name: name.value, username: username.value, bio: bio.value };
       if (avatarFileId !== undefined) patch.avatar_file_id = avatarFileId;
-      state.me = await api('PATCH', '/api/me', patch);
+      state.me = { ...state.me, ...await api('PATCH', '/api/me', patch) };
       renderMe();
       toast(t('profile.saved'));
     }, t('common.save'));
@@ -642,18 +724,290 @@
   $('me-button').onclick = openSettings;
   $('open-settings').onclick = openSettings;
 
+  // ================================================================ приватность и безопасность
+  const passInput = (key, auto) => el('input', { type: 'password', placeholder: t(key), autocomplete: auto || 'current-password', maxlength: 128 });
+  const codeInput = () => el('input', { placeholder: t('auth.code'), inputmode: 'numeric', autocomplete: 'one-time-code', maxlength: 20 });
+  const column = (...c) => el('div', { class: 'column' }, ...c);
+  const reloadMe = async () => { state.me = await api('GET', '/api/me'); };
+  function choice(options, value, labels, onchange) {
+    const sel = el('select', {}, options.map((o) => el('option', { value: o }, labels(o))));
+    sel.value = value;
+    sel.onchange = async () => { try { await onchange(sel.value); } catch (e) { toast(e.message); } };
+    return sel;
+  }
+
+  async function openSecurity() {
+    await reloadMe();
+    const me = state.me;
+    const go = (label, fn, value) => el('button', { class: 'menu-row', onclick: () => Promise.resolve(fn()).catch((e) => toast(e.message)) },
+      el('span', {}, label), el('span', { class: 'muted' }, value || '›'));
+    const rule = (key, options) => field(t('privacy.' + key), choice(options, me.privacy[key], (o) => t('privacy.' + o), async (v) => {
+      state.me.privacy = await api('POST', '/api/me/privacy', { key, value: v });
+    }));
+    const all = ['everyone', 'contacts', 'nobody'];
+    modal(t('sec.title'), column(
+      el('div', { class: 'section-title' }, t('sec.protection')),
+      go('🔑 ' + t('sec.2fa'), open2fa, t(me.two_factor ? 'common.on' : 'common.off')),
+      go('🔒 ' + t('sec.passcode'), openPasscode, t(me.has_passcode ? 'common.on' : 'common.off')),
+      me.has_passcode ? go('⏻ ' + t('sec.lock_now'), lockNow) : null,
+      go('💻 ' + t('sec.sessions'), openSessions),
+      go('✳ ' + t('settings.change_password'), openPassword),
+      go('📜 ' + t('sec.log'), openLog),
+      el('div', { class: 'section-title' }, t('privacy.title')),
+      rule('last_seen', all), rule('photo', all), rule('groups', all), rule('messages', all.slice(0, 2)),
+      el('div', { class: 'muted' }, t('privacy.hint')),
+      go('🚫 ' + t('block.list'), openBlocked),
+      el('div', { class: 'section-title' }, t('settings.account')),
+      field(t('sec.delete_after'), choice([0, 30, 90, 180, 365, 548], me.delete_after_days,
+        (d) => t(d ? 'sec.days' : 'common.never', { n: d }), (v) => api('POST', '/api/me/delete_after', { days: +v }))),
+      el('button', { class: 'danger', onclick: openDelete }, t('sec.delete_account'))), null);
+  }
+
+  function openPassword() {
+    const oldPass = passInput('settings.current_password');
+    const newPass = passInput('settings.new_password', 'new-password');
+    const code = codeInput();
+    modal(t('settings.change_password'), column(oldPass, newPass, state.me.two_factor ? code : null,
+      el('div', { class: 'muted' }, t('sec.password_hint'))), async () => {
+      await api('POST', '/api/me/password', { old_password: oldPass.value, new_password: newPass.value, code: code.value });
+      toast(t('settings.password_changed'));
+    }, t('common.save'));
+  }
+
+  function open2fa() {
+    const pass = passInput('settings.current_password');
+    const code = codeInput();
+    if (state.me.two_factor) {
+      return modal(t('sec.2fa'), column(el('div', {}, t('sec.2fa_on')), pass, code), async () => {
+        await api('POST', '/api/2fa/disable', { password: pass.value, code: code.value });
+        await reloadMe();
+        toast(t('sec.2fa_disabled'));
+      }, t('sec.disable'));
+    }
+    modal(t('sec.2fa'), column(el('div', {}, t('sec.2fa_intro')), pass), async () => {
+      const r = await api('POST', '/api/2fa/setup', { password: pass.value });
+      modal(t('sec.2fa'), column(
+        el('div', {}, t('sec.2fa_scan')),
+        el('code', { class: 'secret-code' }, r.secret.match(/.{1,4}/g).join(' ')),
+        el('a', { href: r.uri }, t('sec.2fa_open')),
+        code), async () => {
+        const done = await api('POST', '/api/2fa/enable', { code: code.value });
+        await reloadMe();
+        modal(t('sec.recovery'), column(el('div', {}, t('sec.recovery_hint')),
+          el('code', { class: 'secret-code' }, done.recovery_codes.join('\n'))), null);
+        return false;
+      }, t('sec.enable'));
+      return false;
+    }, t('common.next'));
+  }
+
+  function openPasscode() {
+    const pass = passInput('settings.current_password');
+    const code = passInput('sec.new_passcode', 'off');
+    const auto = choice([0, 60, 300, 3600, 18000], state.me.auto_lock || 300, (s) => t(s ? 'sec.minutes' : 'common.never', { n: s / 60 }), () => {});
+    modal(t('sec.passcode'), column(el('div', {}, t('sec.passcode_intro')), pass, code, field(t('sec.auto_lock'), auto),
+      el('div', { class: 'muted' }, t('sec.passcode_empty'))), async () => {
+      await api('POST', '/api/passcode', { password: pass.value, passcode: code.value, auto_lock: +auto.value });
+      await reloadMe();
+      toast(t(code.value ? 'sec.passcode_set' : 'sec.passcode_removed'));
+    }, t('common.save'));
+  }
+
+  async function openSessions() {
+    const list = await api('GET', '/api/sessions');
+    const rows = list.map((x) => el('div', { class: 'member-row' },
+      el('div', { class: 'item-body' },
+        el('div', {}, deviceName(x.agent) + (x.current ? ' · ' + t('sec.this_device') : '')),
+        el('div', { class: 'muted' }, `${x.ip} · ${fmtDay(x.last_active)}, ${fmtTime(x.last_active)}`)),
+      x.current ? null : el('button', { class: 'icon', title: t('sec.end_session'), onclick: async () => {
+        try { await api('DELETE', `/api/sessions/${x.id}`); openSessions(); } catch (e) { toast(e.message); }
+      } }, '✕')));
+    modal(t('sec.sessions'), column(...rows, list.length > 1 ? el('button', { class: 'danger', onclick: async () => {
+      try { await api('POST', '/api/sessions/end_others'); openSessions(); } catch (e) { toast(e.message); }
+    } }, t('sec.end_others')) : null), null);
+  }
+  function deviceName(ua) {
+    const b = /Edg\//.test(ua) ? 'Edge' : /OPR\//.test(ua) ? 'Opera' : /YaBrowser/.test(ua) ? 'Yandex' : /Firefox/.test(ua) ? 'Firefox' : /Chrome/.test(ua) ? 'Chrome' : /Safari/.test(ua) ? 'Safari' : '';
+    const o = /Android/.test(ua) ? 'Android' : /iPhone|iPad/.test(ua) ? 'iOS' : /Windows/.test(ua) ? 'Windows' : /Mac OS/.test(ua) ? 'macOS' : /Linux/.test(ua) ? 'Linux' : '';
+    return [b, o].filter(Boolean).join(', ') || ua.slice(0, 60) || '?';
+  }
+
+  async function openLog() {
+    const list = await api('GET', '/api/security_log');
+    modal(t('sec.log'), column(...list.map((x) => el('div', { class: 'profile-row' },
+      el('span', {}, t('log.' + x.event)),
+      el('span', { class: 'muted' }, `${fmtDay(x.created_at)}, ${fmtTime(x.created_at)} · ${x.ip} · ${deviceName(x.agent)}`)))), null);
+  }
+
+  async function openBlocked() {
+    const list = await api('GET', '/api/blocks');
+    modal(t('block.list'), column(list.length ? null : el('div', { class: 'muted' }, t('block.empty')), ...list.map((u) =>
+      el('div', { class: 'member-row' }, userAvatar(u, 'small'), el('div', { class: 'item-body' }, userName(u)),
+        el('button', { class: 'secondary', onclick: async () => {
+          try { await api('DELETE', `/api/blocks/${u.id}`); openBlocked(); } catch (e) { toast(e.message); }
+        } }, t('block.unblock'))))), null);
+  }
+
+  function openDelete() {
+    const pass = passInput('settings.current_password');
+    const code = codeInput();
+    modal(t('sec.delete_account'), column(el('div', {}, t('sec.delete_warning')), pass, state.me.two_factor ? code : null), async () => {
+      await api('POST', '/api/me/delete', { password: pass.value, code: code.value });
+      await sessionEnded();
+    }, t('sec.delete_account'));
+  }
+
+  // ================================================================ секретные чаты
+  async function startSecret(userId) {
+    if (!SecretChats.available()) return toast(t('secret.unavailable'));
+    try {
+      const pair = await SecretChats.newPair();
+      const chat = await api('POST', '/api/secret', { user_id: userId, key: pair.pub });
+      await SecretChats.save(state.me.id, chat.id, pair, true);
+      closeModal();
+      await loadChats();
+      openChat(chat.id);
+    } catch (e) { toast(e.message); }
+  }
+
+  async function acceptSecret(chat) {
+    if (!SecretChats.available()) return toast(t('secret.unavailable'));
+    try {
+      const pair = await SecretChats.newPair();
+      await SecretChats.save(state.me.id, chat.id, pair, false);   // сначала ключ: потерять его нельзя
+      await api('POST', `/api/secret/${chat.id}/accept`, { key: pair.pub });
+      await loadChats();
+      await loadLatest();
+    } catch (e) { toast(e.message); }
+  }
+
+  async function decryptAll(list) {
+    for (const m of list) {
+      if (m.type !== 'secret' || m.plain) continue;
+      try { m.plain = await SecretChats.decrypt(state.me.id, m); } catch { m.plain = null; }
+    }
+    return list;
+  }
+  const fetchMessages = async (path) => decryptAll(await api('GET', path));
+
+  /** Отправить в секретный чат: текст и/или файл, зашифрованные на этом устройстве. */
+  async function sendSecret(chat, text, file, extra = {}) {
+    if (chat.secretState !== 'ready') throw new Error(t('err.secret_state'));
+    const payload = { text };
+    let fileId;
+    if (file) {
+      const sealed = await SecretChats.encryptFile(file);
+      const up = await upload(new File([sealed.blob], 'encrypted', { type: 'application/octet-stream' }));
+      fileId = up.id;
+      payload.file = { name: file.name, mime: file.type, size: file.size, key: sealed.key, iv: sealed.iv, ...extra };
+    }
+    const body = await SecretChats.encrypt(state.me.id, chat.id, payload);
+    if (fileId) body.file_id = fileId;
+    await api('POST', `/api/secret/${chat.id}/messages`, body);
+  }
+
+  const blobUrls = new Map();      // id сообщения -> ссылка на расшифрованный файл в памяти
+  function dropBlobs() { for (const u of blobUrls.values()) URL.revokeObjectURL(u); blobUrls.clear(); }
+  async function secretUrl(msg) {
+    if (blobUrls.has(msg.id)) return blobUrls.get(msg.id);
+    const f = msg.plain.file;
+    const res = await fetch(msg.meta.file.url, { credentials: 'same-origin' });
+    if (!res.ok) throw new Error(t('err.file_not_found'));
+    const data = await SecretChats.decryptFile(await res.arrayBuffer(), f.key, f.iv);
+    // тип из сообщения собеседника: разрешаем только безопасные для показа
+    const mime = String(f.mime || '').split(';')[0];
+    const safe = /^(image\/(png|jpeg|gif|webp)|audio\/[\w.+-]+|video\/(mp4|webm|ogg|quicktime))$/.test(mime) ? mime : 'application/octet-stream';
+    const url = URL.createObjectURL(new Blob([data], { type: safe }));
+    blobUrls.set(msg.id, url);
+    return url;
+  }
+  function renderSecretMedia(msg) {
+    const f = msg.plain?.file;
+    if (!f || !msg.meta?.file) return null;
+    const mime = String(f.mime || '');
+    const name = String(f.name || t('media.file')).slice(0, 200);
+    const box = el('div', {}, el('span', { class: 'muted' }, '…'));
+    const show = async () => {
+      try {
+        const url = await secretUrl(msg);
+        if (f.voice) box.replaceChildren(voicePlayer({ url, duration: +f.duration || 0 }));
+        else if (/^image\/(png|jpeg|gif|webp)$/.test(mime)) box.replaceChildren(el('img', { class: 'media-img', src: url, alt: name, onclick: () => openLightbox(url) }));
+        else if (/^video\/(mp4|webm|ogg|quicktime)$/.test(mime)) box.replaceChildren(el('video', { class: 'media-video', src: url, controls: true }));
+        else { const a = el('a', { href: url, download: name }); a.click(); }
+      } catch (e) { box.replaceChildren(el('span', { class: 'error' }, e.message || t('secret.undecryptable'))); }
+    };
+    if (f.voice || /^(image\/(png|jpeg|gif|webp)|video\/(mp4|webm|ogg|quicktime))$/.test(mime)) show();
+    else {
+      box.replaceChildren(el('div', { class: 'file-box', onclick: show }, el('span', { class: 'file-icon' }, '📄'),
+        el('span', {}, el('div', { class: 'file-name' }, name), el('div', { class: 'muted' }, fmtSize(+f.size || 0)))));
+    }
+    return box;
+  }
+
+  async function openSecretInfo(chat) {
+    const fp = chat.secretState === 'ready' ? await SecretChats.fingerprint(state.me.id, chat.id) : null;
+    modal(t('secret.title'), column(
+      el('div', { class: 'profile-head' }, chatAvatar(chat, 'big'), el('div', { class: 'profile-name' }, chatName(chat))),
+      el('div', {}, t('secret.about')),
+      fp ? el('div', { class: 'section-title' }, t('secret.key')) : null,
+      fp ? el('code', { class: 'secret-code' }, fp.match(/.{8}/g).join(' ')) : null,
+      fp ? el('div', { class: 'muted' }, t('secret.key_hint', { name: chatName(chat) })) : null,
+      field(t('secret.timer'), choice([0, 5, 30, 60, 3600, 86400, 604800], chat.ttl, ttlLabel, (v) => api('POST', `/api/secret/${chat.id}/ttl`, { ttl: +v }))),
+      muteToggle(chat),
+      deleteChatButton(chat, 'secret.close', 'secret.close_confirm')), null);
+  }
+
+  // ---------------------------------------------------------------- автоудаление и удаление чатов
+  function ttlLabel(s) {
+    s = +s;
+    if (!s) return t('common.off');
+    const [n, unit] = s >= 2592000 ? [s / 2592000, 'month'] : s >= 604800 ? [s / 604800, 'week'] : s >= 86400 ? [s / 86400, 'day']
+      : s >= 3600 ? [s / 3600, 'hour'] : s >= 60 ? [s / 60, 'minute'] : [s, 'second'];
+    return t('ttl.' + unit, { n });
+  }
+  const isService = (chat) => chat.peer?.username === 'messenger_service';
+  const ttlField = (chat) => (isService(chat) ? null : field(t('ttl.title'), choice(state.config.ttl_choices || [0], chat.ttl, ttlLabel,
+    (v) => api('POST', `/api/chats/${chat.id}/ttl`, { ttl: +v }))));
+  function deleteChatButton(chat, label, question) {
+    if (isService(chat)) return null;
+    return el('button', { class: 'danger', onclick: async () => {
+      if (!confirm(t(question))) return;
+      try { await api('DELETE', `/api/chats/${chat.id}`); closeModal(); } catch (e) { toast(e.message); }
+    } }, t(label));
+  }
+
+  /** Убрать из фото скрытые данные (место съёмки, модель телефона): перерисовываем картинку. */
+  async function cleanImage(file) {
+    if (!/^image\/(png|jpeg|webp)$/.test(file.type)) return file;
+    const bmp = await createImageBitmap(file);
+    const c = el('canvas');
+    c.width = bmp.width;
+    c.height = bmp.height;
+    c.getContext('2d').drawImage(bmp, 0, 0);
+    bmp.close();
+    const blob = await new Promise((r) => c.toBlob(r, file.type, 0.92));
+    if (!blob) throw new Error(t('err.image_required'));
+    return new File([blob], file.name, { type: blob.type });
+  }
+
   // ================================================================ профили и инфо о чате
   async function openProfile(userId) {
     if (userId === state.me.id) return openSettings();
     const u = await api('GET', `/api/users/${userId}`);
     const body = el('div', {},
       el('div', { class: 'profile-head' },
-        avatar(u.display_name, u.id, { size: 'big', url: u.avatar, online: u.online }),
-        el('div', { class: 'profile-name' }, (u.is_bot ? '🤖 ' : '') + u.display_name),
+        avatar(userName(u), u.id, { size: 'big', url: u.avatar, online: u.online }),
+        el('div', { class: 'profile-name' }, (u.is_bot ? '🤖 ' : '') + userName(u)),
         el('div', { class: 'muted' }, lastSeenText(u))),
       el('div', { class: 'profile-row' }, el('span', {}, '@' + u.username), el('span', { class: 'muted' }, t('profile.username_label'))),
       u.bio ? el('div', { class: 'profile-row' }, el('span', {}, u.bio), el('span', { class: 'muted' }, t('profile.bio'))) : null,
-      el('button', { onclick: () => startPrivate(u.id), style: 'width:100%;margin-top:8px' }, t('profile.send_message')));
+      el('div', { class: 'column' },
+        u.is_deleted ? null : el('button', { onclick: () => startPrivate(u.id).catch((e) => toast(e.message)) }, t('profile.send_message')),
+        u.is_deleted || u.is_bot || u.blocked ? null : el('button', { class: 'secondary', onclick: () => startSecret(u.id) }, '🔒 ' + t('secret.start')),
+        u.is_deleted || u.username === 'messenger_service' ? null : el('button', { class: 'secondary', onclick: async () => {
+          if (!u.blocked && !confirm(t('block.confirm', { name: userName(u) }))) return;
+          try { await api(u.blocked ? 'DELETE' : 'POST', `/api/blocks/${u.id}`); await loadChats(); closeModal(); } catch (e) { toast(e.message); }
+        } }, t(u.blocked ? 'block.unblock' : 'block.block'))));
     modal(t('profile.title'), body, null);
   }
 
@@ -671,10 +1025,11 @@
   function openChatInfo() {
     const chat = state.current;
     if (!chat) return;
+    if (chat.secret) return openSecretInfo(chat);
     if (chat.type === 'private' && !chat.is_saved) return openProfileWithMute(chat);
     if (chat.is_saved) {
       return modal(t('chat.saved'), el('div', { class: 'profile-head' }, chatAvatar(chat, 'big'),
-        el('div', { class: 'muted' }, t('chat.saved_hint'))), null);
+        el('div', { class: 'muted' }, t('chat.saved_hint')), ttlField(chat)), null);
     }
     const isOwner = chat.owner_id === state.me.id;
     let avatarFileId;
@@ -685,11 +1040,11 @@
       members.append(el('div', { class: 'member-row', onclick: () => openProfile(m.id) },
         userAvatar(m, 'small'),
         el('div', { class: 'item-body' },
-          el('div', {}, m.display_name + (m.id === chat.owner_id ? ' 👑' : '')),
+          el('div', {}, userName(m) + (m.id === chat.owner_id ? ' 👑' : '')),
           el('div', { class: 'muted' }, lastSeenText(m))),
         isOwner && m.id !== state.me.id ? el('button', { class: 'icon', title: t('group.remove'), onclick: async (e) => {
           e.stopPropagation();
-          if (!confirm(t('group.remove_confirm', { name: m.display_name }))) return;
+          if (!confirm(t('group.remove_confirm', { name: userName(m) }))) return;
           try { await api('DELETE', `/api/chats/${chat.id}/members/${m.id}`); closeModal(); } catch (err) { toast(err.message); }
         } }, '✕') : null));
     }
@@ -698,7 +1053,7 @@
         isOwner ? el('button', { class: 'link', onclick: async () => {
           const file = await pickFile('image/png,image/jpeg,image/gif,image/webp');
           if (!file) return;
-          try { const f = await upload(file); avatarFileId = f.id; av.replaceChildren(avatar(chat.title, -chat.id, { size: 'big', url: f.url })); }
+          try { const f = await upload(await cleanImage(file)); avatarFileId = f.id; av.replaceChildren(avatar(chat.title, -chat.id, { size: 'big', url: f.url })); }
           catch (e) { toast(e.message); }
         } }, t('group.change_photo')) : null),
       field(t('group.title'), title),
@@ -707,7 +1062,9 @@
         el('div', { class: 'section-title' }, t('group.members_count', { n: chat.members.length })),
         el('button', { class: 'link', onclick: addMembers }, '＋ ' + t('common.add'))),
       members,
-      el('button', { class: 'danger', onclick: leaveGroup }, t('group.leave')));
+      isOwner ? ttlField(chat) : null,
+      el('button', { class: 'danger', onclick: leaveGroup }, t('group.leave')),
+      isOwner ? deleteChatButton(chat, 'group.delete', 'group.delete_confirm') : null);
     modal(t('group.info'), body, isOwner ? async () => {
       const patch = {};
       if (title.value.trim() !== chat.title) patch.title = title.value;
@@ -718,7 +1075,7 @@
 
   async function openProfileWithMute(chat) {
     await openProfile(chat.peer.id);
-    $('modal-body').append(muteToggle(chat));
+    $('modal-body').append(column(muteToggle(chat), ttlField(chat), deleteChatButton(chat, 'chat.delete', 'chat.delete_confirm')));
   }
 
   async function addMembers() {
@@ -740,7 +1097,7 @@
   async function openChat(id) {
     const chat = state.chats.find((c) => c.id === id);
     if (!chat) return;
-    if (state.current?.id !== id) cancelContext();
+    if (state.current?.id !== id) { cancelContext(); dropBlobs(); }
     state.current = chat;
     $('empty').classList.add('hidden');
     $('chat-view').classList.remove('hidden');
@@ -756,8 +1113,8 @@
 
   async function loadLatest() {
     const chat = state.current;
-    const msgs = await api('GET', `/api/chats/${chat.id}/messages?limit=${PAGE}`);
-    if (state.current !== chat) return;
+    const msgs = await fetchMessages(`/api/chats/${chat.id}/messages?limit=${PAGE}`);
+    if (state.current?.id !== chat.id) return;
     state.messages = msgs;
     state.hasMore = msgs.length >= PAGE;
     state.hasNewer = false;
@@ -767,6 +1124,9 @@
 
   function closeChat() {
     state.current = null;
+    state.messages = [];
+    $('messages').replaceChildren();
+    dropBlobs();
     $('chat-view').classList.add('hidden');
     $('empty').classList.remove('hidden');
     $('main').classList.remove('chat-open');
@@ -780,15 +1140,40 @@
     const av = chatAvatar(chat);
     av.id = 'chat-avatar';
     $('chat-avatar').replaceWith(av);
-    $('chat-title').textContent = chat.title + (chat.muted ? ' 🔕' : '');
+    $('chat-title').textContent = (chat.secret ? '🔒 ' : '') + chatName(chat) + (chat.muted ? ' 🔕' : '');
     const typing = typingText(chat.id);
     let sub;
     if (typing) sub = typing;
     else if (chat.is_saved) sub = t('chat.saved_sub');
     else if (chat.type === 'group') sub = t('group.members_online', { n: chat.members.length, online: chat.members.filter((m) => m.online).length });
     else sub = lastSeenText(chat.peer);
+    if (chat.ttl) sub += ' · ⏱ ' + ttlLabel(chat.ttl);
     $('chat-subtitle').textContent = sub;
+    $('toggle-search').classList.toggle('hidden', !!chat.secret);
+    renderBanner(chat);
     $('chat-subtitle').classList.toggle('accent', !!typing || (chat.type === 'private' && !!chat.peer?.online));
+  }
+
+  /** Плашка вместо поля ввода: приглашение в секретный чат, блокировка, потерянные ключи. */
+  function renderBanner(chat) {
+    const box = $('chat-banner');
+    let content = null;
+    const st = chat.secretState;
+    if (chat.secret && st === 'pending' && !chat.secret.initiator) {
+      content = [t('secret.invite', { name: chatName(chat) }),
+        el('button', { onclick: () => acceptSecret(chat) }, t('secret.accept')),
+        el('button', { class: 'secondary', onclick: () => api('DELETE', `/api/chats/${chat.id}`).catch((e) => toast(e.message)) }, t('secret.decline'))];
+    } else if (chat.secret && st === 'pending') content = [t('secret.waiting')];
+    else if (chat.secret && st === 'lost') content = [t('secret.lost')];
+    else if (chat.secret && st === 'tampered') content = ['⚠ ' + t('secret.tampered')];
+    else if (chat.blocked) {
+      content = [t('block.you_blocked'), el('button', { onclick: async () => {
+        try { await api('DELETE', `/api/blocks/${chat.peer.id}`); await loadChats(); } catch (e) { toast(e.message); }
+      } }, t('block.unblock'))];
+    } else if (chat.peer?.is_deleted) content = [t('user.deleted')];
+    box.classList.toggle('hidden', !content);
+    $('composer').classList.toggle('hidden', !!content || !!state.recording);
+    if (content) box.replaceChildren(...content);
   }
 
   function renderPinned() {
@@ -875,8 +1260,8 @@
     if (box.scrollTop < 150 && state.hasMore && state.messages.length) {
       state.loading = true;
       try {
-        const older = await api('GET', `/api/chats/${chat.id}/messages?before=${state.messages[0].id}&limit=${PAGE}`);
-        if (state.current !== chat) return;
+        const older = await fetchMessages(`/api/chats/${chat.id}/messages?before=${state.messages[0].id}&limit=${PAGE}`);
+        if (state.current?.id !== chat.id) return;
         state.hasMore = older.length >= PAGE;
         const prevHeight = box.scrollHeight;
         state.messages = [...older, ...state.messages];
@@ -886,8 +1271,8 @@
     } else if (state.hasNewer && box.scrollHeight - box.scrollTop - box.clientHeight < 150) {
       state.loading = true;
       try {
-        const newer = await api('GET', `/api/chats/${chat.id}/messages?after=${state.messages[state.messages.length - 1].id}&limit=${PAGE}`);
-        if (state.current !== chat) return;
+        const newer = await fetchMessages(`/api/chats/${chat.id}/messages?after=${state.messages[state.messages.length - 1].id}&limit=${PAGE}`);
+        if (state.current?.id !== chat.id) return;
         state.hasNewer = newer.length >= PAGE;
         for (const m of newer) appendMessage(m);
         markRead();
@@ -900,7 +1285,7 @@
     let row = $('messages').querySelector(`.msg[data-id="${messageId}"]`);
     if (!row) {
       const msgs = await api('GET', `/api/chats/${chat.id}/messages?around=${messageId}`);
-      if (state.current !== chat) return;
+      if (state.current?.id !== chat.id) return;
       state.messages = msgs;
       state.hasMore = true;
       state.hasNewer = msgs.filter((m) => m.id > messageId).length >= 30;
@@ -948,6 +1333,7 @@
   }
 
   function renderMedia(msg) {
+    if (msg.type === 'secret') return renderSecretMedia(msg);
     const f = msg.meta?.file;
     if (!f) return null;
     switch (msg.type) {
@@ -983,13 +1369,14 @@
     const showName = !mine && msg.sender && (isGroup || msg.sender.is_bot);
     const bubble = el('div', { class: 'bubble' },
       msg.forwarded_from ? el('div', { class: 'forwarded' }, '↪ ' + t('msg.forwarded_from', { name: msg.forwarded_from })) : null,
-      showName ? el('div', { class: 'sender', onclick: () => openProfile(msg.sender.id) }, msg.sender.display_name) : null,
+      showName ? el('div', { class: 'sender', onclick: () => openProfile(msg.sender.id) }, userName(msg.sender)) : null,
       msg.reply ? el('div', { class: 'quote', onclick: () => !msg.reply.deleted && jumpTo(msg.reply.id) },
         el('div', { class: 'quote-name' }, msg.reply.sender_name || t('msg.message')),
         el('div', { class: 'quote-text' }, msg.reply.deleted ? t('msg.deleted') : previewText({ ...msg.reply, meta: { file: { name: msg.reply.file_name } } }))) : null,
       renderMedia(msg),
-      msg.text ? el('div', { class: 'text' }, richText(msg.text)) : null,
+      msgText(msg) ? el('div', { class: 'text' + (msg.type === 'secret' && !msg.plain ? ' muted' : '') }, richText(msgText(msg))) : null,
       el('div', { class: 'msg-footer' },
+        msg.expires_at || msg.ttl ? el('span', { title: t('ttl.title') }, '⏱') : null,
         msg.edited ? el('span', {}, t('msg.edited')) : null,
         el('span', { class: 'time' }, fmtTime(msg.created_at)),
         mine ? el('span', { class: 'ticks' }, isReadByOthers(msg) ? '✓✓' : '✓') : null));
@@ -999,11 +1386,13 @@
       row.append(a);
     }
     row.append(bubble);
+    const secret = msg.type === 'secret';
     row.append(el('div', { class: 'msg-actions' },
-      el('button', { title: t('msg.reply'), onclick: () => startReply(msg) }, '↩'),
+      secret ? null : el('button', { title: t('msg.reply'), onclick: () => startReply(msg) }, '↩'),
       el('button', { title: t('common.more'), onclick: (e) => { e.stopPropagation(); openContextMenu(msg, e.clientX, e.clientY, row); } }, '⋯')));
     row.addEventListener('contextmenu', (e) => { e.preventDefault(); openContextMenu(msg, e.clientX, e.clientY, row); });
-    row.addEventListener('dblclick', (e) => { if (!e.target.closest('a,button,img,video')) startReply(msg); });
+    row.addEventListener('dblclick', (e) => { if (!secret && !e.target.closest('a,button,img,video')) startReply(msg); });
+    if (secret) return row;      // плагины не видят секретные сообщения
     for (const fn of decorators) { try { fn(msg, row); } catch (e) { console.error(e); } }
     return row;
   }
@@ -1014,14 +1403,16 @@
     const mine = msg.sender?.id === state.me.id;
     const canDelete = mine || (chat.type === 'group' && chat.owner_id === state.me.id);
     const pinned = chat.pinned?.id === msg.id;
+    const secret = msg.type === 'secret';
+    const text = msgText(msg);
     const items = [
-      ['↩ ' + t('msg.reply'), () => startReply(msg)],
-      msg.text ? ['📋 ' + t('msg.copy'), () => navigator.clipboard.writeText(msg.text).then(() => toast(t('msg.copied')))] : null,
-      mine && msg.type !== 'voice' ? ['✏️ ' + t('msg.edit'), () => startEdit(msg)] : null,
-      ['📌 ' + (pinned ? t('pin.unpin') : t('pin.pin')), () => api('POST', `/api/chats/${chat.id}/pin`, { message_id: pinned ? null : msg.id }).catch((e) => toast(e.message))],
-      ['↪ ' + t('msg.forward'), () => forwardMessage(msg)],
-      msg.meta?.file ? ['⬇ ' + t('msg.download'), () => { const a = el('a', { href: msg.meta.file.url, download: msg.meta.file.name }); a.click(); }] : null,
-      ...actions.filter((a) => !a.filter || a.filter(msg)).map((a) => [a.label, (item) => a.fn(msg, item || row)]),
+      secret ? null : ['↩ ' + t('msg.reply'), () => startReply(msg)],
+      text && (!secret || msg.plain) ? ['📋 ' + t('msg.copy'), () => navigator.clipboard.writeText(text).then(() => toast(t('msg.copied')))] : null,
+      mine && !secret && msg.type !== 'voice' && !msg.forwarded_from ? ['✏️ ' + t('msg.edit'), () => startEdit(msg)] : null,
+      secret ? null : ['📌 ' + (pinned ? t('pin.unpin') : t('pin.pin')), () => api('POST', `/api/chats/${chat.id}/pin`, { message_id: pinned ? null : msg.id }).catch((e) => toast(e.message))],
+      secret ? null : ['↪ ' + t('msg.forward'), () => forwardMessage(msg)],
+      msg.meta?.file && !secret ? ['⬇ ' + t('msg.download'), () => { const a = el('a', { href: msg.meta.file.url, download: msg.meta.file.name }); a.click(); }] : null,
+      ...actions.filter((a) => !secret && (!a.filter || a.filter(msg))).map((a) => [a.label, (item) => a.fn(msg, item || row)]),
       canDelete ? ['🗑 ' + t('msg.delete'), async () => {
         if (!confirm(t('msg.delete_confirm'))) return;
         try { await api('DELETE', `/api/messages/${msg.id}`); } catch (e) { toast(e.message); }
@@ -1043,14 +1434,14 @@
 
   async function forwardMessage(msg) {
     const list = el('div', {});
-    for (const c of state.chats) {
+    for (const c of state.chats.filter((x) => !x.secret)) {
       list.append(el('div', { class: 'member-row', onclick: async () => {
         try {
           await api('POST', `/api/messages/${msg.id}/forward`, { chat_id: c.id });
           closeModal();
-          toast(t('msg.forwarded_to', { chat: c.title }));
+          toast(t('msg.forwarded_to', { chat: chatName(c) }));
         } catch (e) { toast(e.message); }
-      } }, chatAvatar(c, 'small'), el('div', { class: 'item-body' }, c.title)));
+      } }, chatAvatar(c, 'small'), el('div', { class: 'item-body' }, chatName(c))));
     }
     modal(t('msg.forward_to'), list, null);
   }
@@ -1074,7 +1465,7 @@
   function startReply(msg) {
     state.editing = null;
     state.replyTo = msg;
-    showContext(t('msg.reply_to', { name: msg.sender?.display_name || '' }), previewText(msg));
+    showContext(t('msg.reply_to', { name: userName(msg.sender) }), previewText(msg));
     input.focus();
     updateSendButton();
   }
@@ -1122,6 +1513,8 @@
     input.style.height = 'auto';
     input.style.height = Math.min(input.scrollHeight, 160) + 'px';
   }
+
+  window.addEventListener('resize', autosize);
 
   function updateSendButton() {
     const voice = !input.value.trim() && !state.editing;
@@ -1175,7 +1568,7 @@
       return;
     }
     if (e.key === 'ArrowUp' && !input.value) {
-      const lastMine = [...state.messages].reverse().find((m) => m.sender?.id === state.me.id && m.type !== 'voice');
+      const lastMine = [...state.messages].reverse().find((m) => m.sender?.id === state.me.id && !['voice', 'secret', 'system'].includes(m.type) && !m.forwarded_from);
       if (lastMine) { e.preventDefault(); startEdit(lastMine); }
       return;
     }
@@ -1188,6 +1581,7 @@
 
   async function sendPayload(payload) {
     const chat = state.current;
+    if (chat.secret) return sendSecret(chat, payload.text || '', payload.file);
     if (state.replyTo) payload.reply_to = state.replyTo.id;
     await api('POST', `/api/chats/${chat.id}/messages`, payload);
     if (state.hasNewer) await loadLatest();
@@ -1238,8 +1632,10 @@
       $('modal-ok').textContent = t('files.uploading');
       try {
         for (let i = 0; i < files.length; i++) {
-          const f = await upload(files[i]);
-          await sendPayload({ file_id: f.id, text: i === 0 ? caption.value : '' });
+          const file = await cleanImage(files[i]);
+          const text = i === 0 ? caption.value : '';
+          if (state.current.secret) await sendPayload({ file, text });
+          else await sendPayload({ file_id: (await upload(file)).id, text });
         }
         if (caption.value && caption.value === input.value.trim()) { input.value = ''; autosize(); updateSendButton(); }
         cancelContext();
@@ -1307,7 +1703,9 @@
       const type = (rec.mimeType || 'audio/webm').split(';')[0];
       const ext = type.includes('ogg') ? 'ogg' : type.includes('mp4') ? 'm4a' : 'webm';
       try {
-        const f = await upload(new File(chunks, `voice.${ext}`, { type }));
+        const file = new File(chunks, `voice.${ext}`, { type });
+        if (chat.secret) return await sendSecret(chat, '', file, { voice: true, duration });
+        const f = await upload(file);
         const payload = { type: 'voice', file_id: f.id, duration };
         if (replyTo) payload.reply_to = replyTo.id;
         await api('POST', `/api/chats/${chat.id}/messages`, payload);
@@ -1333,8 +1731,13 @@
   });
 
   // ================================================================ поехали
-  initI18n().then(() => {
+  initI18n().then(async () => {
+    state.session = await api('GET', '/api/session').catch(() => null);
     updateSendButton();
-    if (state.token) start(); else $('auth').classList.remove('hidden');
+    if (!state.session) { toast(t('err.internal'), 10000); return; }
+    $('auth-toggle').classList.toggle('hidden', state.session.registration === 'closed');
+    if (state.session.locked) showLock();
+    else if (state.session.authenticated) start();
+    else $('auth').classList.remove('hidden');
   });
 })();
