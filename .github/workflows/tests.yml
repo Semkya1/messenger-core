@@ -23,7 +23,7 @@ jobs:
       - uses: actions/checkout@v4
       - run: docker build -t messenger .
       - run: |
-          docker run -d --name m --read-only --cap-drop ALL -v data:/data -p 8000:8000 messenger
+          docker run -d --name msgr --read-only --cap-drop ALL -v data:/data -p 8000:8000 messenger
           for i in $(seq 20); do curl -fsS localhost:8000/api/session && exit 0; sleep 1; done
-          docker logs m; exit 1
+          docker logs msgr; exit 1
       - run: docker run --rm -e DOMAIN=localhost -v "$PWD/deploy/Caddyfile:/etc/caddy/Caddyfile:ro" caddy:2 caddy validate --config /etc/caddy/Caddyfile
