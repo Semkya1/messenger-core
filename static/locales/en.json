@@ -285,5 +285,6 @@
   "err.secret_unsupported": "Not available in secret chats",
   "err.secret_state": "The secret chat is not ready or is already closed",
   "err.cannot_forward": "This message cannot be forwarded",
-  "err.cannot_delete_service": "Security notifications cannot be deleted"
+  "err.cannot_delete_service": "Security notifications cannot be deleted",
+  "err.name_reserved": "This name is reserved"
 }

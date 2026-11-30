@@ -76,6 +76,23 @@
   }
 
   const aad = (chatId, initiator, n) => enc.encode(`${chatId}|${initiator ? 'i' : 'r'}|${n}`);
+  // Содержимое пишет собеседник: приводим к ожидаемым типам, чтобы мусор не сломал показ чата
+  const str = (v, max) => (typeof v === 'string' ? v.slice(0, max) : '');
+  const num = (v, max) => (Number.isFinite(v) && v >= 0 && v <= max ? v : 0);
+  function clean(p) {
+    const out = { text: str(p?.text, 4000) };
+    const f = p?.file;
+    if (f && typeof f === 'object') {
+      out.file = {
+        // без символов, разворачивающих текст: «фотоgpj.exe» не притворится картинкой
+        name: str(f.name, 200).replace(/[\u0000-\u001f\u007f\u200b-\u200f\u202a-\u202e\u2060-\u2069\\/:*?"<>|]/g, '_'),
+        mime: str(f.mime, 100), key: str(f.key, 100), iv: str(f.iv, 100),
+        size: num(f.size, 1e10), duration: num(f.duration, 3600), voice: f.voice === true,
+      };
+    }
+    return out;
+  }
+
   const id = (userId, chatId) => `${userId}:${chatId}`;
 
   window.SecretChats = {
@@ -129,18 +146,17 @@
       const plain = await subtle.decrypt(
         { name: 'AES-GCM', iv: unb64(e.iv), additionalData: aad(msg.chat_id, fromInitiator, e.n) },
         own ? rec.keys.ownKey : rec.keys.recvKey, unb64(e.ct));
-      if (!own) {
-        // один номер — одно сообщение: сервер не может показать старое сообщение ещё раз под новым id
-        const ok = await update(key, (v, out) => {
-          const known = v.seen[e.n];
-          out(known === undefined || known === msg.id);
-          if (known !== undefined) return undefined;
-          v.seen[e.n] = msg.id;
-          return v;
-        });
-        if (!ok) throw new Error('replay');
-      }
-      return JSON.parse(dec.decode(plain));
+      // один номер — одно сообщение: сервер не может показать старое сообщение (и своё тоже) ещё раз под новым id
+      const slot = (own ? 'own' : 'peer') + e.n;
+      const ok = await update(key, (v, out) => {
+        const known = v.seen[slot];
+        out(known === undefined || known === msg.id);
+        if (known !== undefined) return undefined;
+        v.seen[slot] = msg.id;
+        return v;
+      });
+      if (!ok) throw new Error('replay');
+      return clean(JSON.parse(dec.decode(plain)));
     },
 
     async encryptFile(file) {

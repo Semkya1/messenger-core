@@ -57,6 +57,8 @@ def setup(api):
     def chat_created(chat):
         pass
 
+    # Безопасность своего эндпоинта: проверяйте доступ (api.is_member, api.check_can_write), ставьте лимит
+    # (api.limit) и не пишите регулярных выражений с вложенными повторами вроде (a+.*)+ — они вешают сервер.
     # 7) Свой HTTP-эндпоинт (клиент вызывает Messenger.api('POST', '/api/plugins/my_feature/do', {...}))
     @api.route("POST", "/api/plugins/my_feature/do")
     def do(req):

@@ -183,6 +183,7 @@ def ip_bucket(ip):
 
 
 # ------------------------------------------------------------------ тексты и файлы
+MAX_INPUT = 20_000        # длиннее не обрабатываем вовсе: посимвольная очистка мегабайтов — способ загрузить сервер
 _FORBIDDEN = {"Cc", "Cs", "Co", "Cn"}
 _INVISIBLE = set("​‎‏⁠﻿­؜᠎") | {chr(c) for c in range(0x202A, 0x202F)} | {
     chr(c) for c in range(0x2066, 0x206A)}
@@ -190,14 +191,38 @@ _INVISIBLE = set("​‎‏⁠﻿­؜᠎") | {chr(c) for c in range(0x202A, 0x20
 
 def clean_name(value, limit):
     """Имя без управляющих, невидимых и разворачивающих текст символов (защита от подделки имён)."""
-    text = unicodedata.normalize("NFC", str(value or ""))
+    text = unicodedata.normalize("NFC", str(value or "")[:MAX_INPUT])
     text = "".join(ch for ch in text if ch not in _INVISIBLE and unicodedata.category(ch) not in _FORBIDDEN)
     return " ".join(text.split())[:limit].strip()
 
 
 def clean_text(value):
     """Текст сообщения: оставляем переводы строк, убираем управляющие символы и одиночные суррогаты."""
-    return "".join(ch for ch in str(value or "") if ch in "\n\t" or unicodedata.category(ch) not in {"Cc", "Cs"}).strip()
+    return "".join(ch for ch in str(value or "")[:MAX_INPUT] if ch in "\n\t" or unicodedata.category(ch) not in {"Cc", "Cs"}).strip()
+
+
+_LOOKALIKE = str.maketrans("асеорхуіјѕԁмтнвк0135$", "aceopxyijsdmthbkoiess")
+_OFFICIAL = {"messenger", "messengerservice", "messengersupport", "messengersecurity", "support", "security",
+             "admin", "administrator", "telegram"}
+_OFFICIAL_RU = {"мессенджер", "поддержка", "техподдержка", "службабезопасности", "администратор", "администрация", "админ"}
+
+
+def is_official_name(name):
+    """Имя, под которым мошенник мог бы выдать себя за службу (в том числе похожими буквами)."""
+    low = "".join(ch for ch in unicodedata.normalize("NFKD", name).casefold() if ch.isalnum() or ch == "$")
+    plain = "".join(ch for ch in unicodedata.normalize("NFKC", name).casefold() if ch.isalnum())
+    return low.translate(_LOOKALIKE) in _OFFICIAL or plain in _OFFICIAL_RU
+
+
+def device_name(agent):
+    """Короткое название устройства. В уведомления попадает только оно: текст User-Agent пишет сам входящий."""
+    def first(table):
+        return next((name for mark, name in table if mark in agent), "")
+    browser = first((("Edg/", "Edge"), ("OPR/", "Opera"), ("YaBrowser", "Yandex"), ("Firefox", "Firefox"),
+                     ("Chrome", "Chrome"), ("Safari", "Safari")))
+    system = first((("Android", "Android"), ("iPhone", "iOS"), ("iPad", "iOS"), ("Windows", "Windows"),
+                    ("Mac OS", "macOS"), ("Linux", "Linux")))
+    return ", ".join(x for x in (browser, system) if x) or "?"
 
 
 def clean_filename(value):

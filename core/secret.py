@@ -95,6 +95,7 @@ def register(app):
         ttl = int(req.body.get("ttl", 0))
         if ttl not in SECRET_TTL:
             raise HttpError(400, "err.bad_request")
+        app.limit(f"chatedit:{uid}", 30, 600)
         db.execute("UPDATE chats SET ttl = ? WHERE id = ?", (ttl, cid))
         app.emit_to_chat(cid, "chat:update", {"chat_id": cid})
         return {"ok": True}

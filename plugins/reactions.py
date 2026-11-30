@@ -29,6 +29,8 @@ def setup(api):
         msg = api.db.one("SELECT chat_id FROM messages WHERE id = ?", (message_id,))
         if not msg or not api.is_member(msg["chat_id"], req.user["id"]):
             raise api.error(404, "err.message_not_found")
+        api.check_can_write(req.user["id"], msg["chat_id"])     # заблокированный не достаёт реакциями
+        api.limit(req.user["id"], 60, 60)
         key = (message_id, req.user["id"], emoji)
         if api.db.one("SELECT 1 AS x FROM reactions WHERE message_id=? AND user_id=? AND emoji=?", key):
             api.db.execute("DELETE FROM reactions WHERE message_id=? AND user_id=? AND emoji=?", key)

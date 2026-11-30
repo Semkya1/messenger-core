@@ -4,7 +4,9 @@ import re
 NAME = "word_filter"
 
 BAD_WORDS = ["дурак", "идиот"]          # дополните своим списком
-SPAM_PATTERN = re.compile(r"(https?://\S+.*){4,}", re.I)   # 4+ ссылки в одном сообщении
+MAX_LINKS = 3
+# Простое выражение без вложенных повторов: на "(...+.*){4,}" одно хитрое сообщение вешало весь сервер (ReDoS)
+LINK = re.compile(r"https?://", re.I)
 
 
 def setup(api):
@@ -15,7 +17,7 @@ def setup(api):
 
     @api.on("message:before")
     def moderate(draft):
-        if SPAM_PATTERN.search(draft["text"]):
+        if len(LINK.findall(draft["text"])) > MAX_LINKS:
             raise api.reject("word_filter.spam")   # ключ перевода — пользователь увидит текст на своём языке
         text = draft["text"]
         for word in BAD_WORDS:

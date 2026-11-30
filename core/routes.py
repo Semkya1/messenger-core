@@ -80,7 +80,6 @@ def register(app):
     # ------------------------------------------------------------ файлы
     @r("POST", "/api/upload", raw=True)
     def upload(req):
-        app.limit(f"upload:{req.user['id']}", 60, 600)
         if not req.raw:
             raise HttpError(400, "err.empty_file")
         return app.save_upload(req.user["id"], unquote(req.headers.get("X-File-Name") or "file"), req.raw)
@@ -123,6 +122,9 @@ def register(app):
                 if not other or other["deleted"]:
                     raise HttpError(404, "err.user_not_found")
                 if not app.can_see_user(uid, other):
+                    # одного id мало: нужен @username, найденный поиском, иначе id можно перебирать
+                    if str(req.body.get("username", "")).lower() != other["username"].lower():
+                        raise HttpError(404, "err.user_not_found")
                     app.require_can_message(uid, other)
                 chat_id = app.get_or_create_private(uid, other["id"])
         return app.serialize_chat(app.get_chat(chat_id), uid)
@@ -225,6 +227,7 @@ def register(app):
     @r("POST", "/api/chats/{chat_id}/mute")
     def mute(req, chat_id):
         chat = app.require_member(int(chat_id), req.user["id"], allow_secret=True)
+        app.limit(f"mute:{req.user['id']}", 60, 60)
         db.execute("UPDATE chat_members SET muted = ? WHERE chat_id = ? AND user_id = ?",
                    (int(bool(req.body.get("muted"))), chat["id"], req.user["id"]))
         return {"ok": True}
@@ -233,6 +236,7 @@ def register(app):
     def read(req, chat_id):
         chat = app.require_member(int(chat_id), req.user["id"], allow_secret=True)
         cid, uid = chat["id"], req.user["id"]
+        app.limit(f"read:{uid}", 300, 60)
         with db.tx():
             last = db.one("SELECT MAX(id) AS id FROM messages WHERE chat_id = ?", (cid,))["id"] or 0
             message_id = max(0, min(int(req.body.get("message_id", 0)), last))
@@ -273,6 +277,7 @@ def register(app):
         chat = app.require_member(int(chat_id), req.user["id"], allow_secret=True)
         try:
             app.require_can_write(chat, req.user["id"])
+            app.limit(f"typing:{req.user['id']}", 90, 60)
         except HttpError:
             return {"ok": True}
         action = "recording" if req.body.get("action") == "recording" else "typing"

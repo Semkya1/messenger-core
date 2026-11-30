@@ -3,6 +3,7 @@
 HTTP-сервер — core/http.py, вход и сессии — core/auth.py, секретные чаты — core/secret.py,
 маршруты чатов и сообщений — core/routes.py. Только стандартная библиотека Python.
 """
+import contextlib
 import json
 import os
 import re
@@ -28,6 +29,7 @@ MAX_TEXT = 4000
 MAX_UPLOAD = int(os.environ.get("MAX_UPLOAD_MB", "25")) * 1024 * 1024
 USER_QUOTA = int(os.environ.get("USER_QUOTA_MB", "1024")) * 1024 * 1024
 MAX_GROUP = 500
+MAX_UPLOADS, MAX_UPLOADS_PER_USER = 8, 2
 TTL_CHOICES = (0, 86400, 604800, 2592000)                        # обычные чаты: выкл, день, неделя, месяц
 PRIVACY = {                                                      # ключ -> (варианты, по умолчанию)
     "last_seen": (("everyone", "contacts", "nobody"), "everyone"),
@@ -54,6 +56,8 @@ class Messenger:
         self.routes = []
         self._ctx = threading.local()
         self._stop = threading.Event()
+        self._uploads = {}
+        self._uploads_lock = threading.Lock()
         self.service_bot = self._ensure_service_bot()
 
         from . import auth, routes, secret
@@ -241,6 +245,21 @@ class Messenger:
     def file_public(f):
         return {"id": f["id"], "url": f"/files/{f['token']}", "name": f["name"], "mime": f["mime"], "size": f["size"]}
 
+    @contextlib.contextmanager
+    def upload_slot(self, user_id):
+        """Тело загрузки держится в памяти, поэтому одновременных загрузок немного."""
+        with self._uploads_lock:
+            if sum(self._uploads.values()) >= MAX_UPLOADS or self._uploads.get(user_id, 0) >= MAX_UPLOADS_PER_USER:
+                raise HttpError(429, "err.flood", extra={"retry_after": 5}, seconds=5)
+            self._uploads[user_id] = self._uploads.get(user_id, 0) + 1
+        try:
+            yield
+        finally:
+            with self._uploads_lock:
+                self._uploads[user_id] -= 1
+                if not self._uploads[user_id]:
+                    del self._uploads[user_id]
+
     def own_file(self, file_id, user_id):
         f = self.db.one("SELECT * FROM files WHERE id = ?", (int(file_id),))
         if not f or f["owner_id"] != user_id:
@@ -370,7 +389,8 @@ class Messenger:
         return chat_id
 
     def check_can_add(self, adder_id, user):
-        if not user or user["deleted"]:
+        # незнакомых добавлять нельзя: перебором id так собирали список всех пользователей
+        if not user or user["deleted"] or not self.can_see_user(adder_id, user):
             raise HttpError(404, "err.user_not_found")
         if user["id"] != adder_id and (self.has_blocked(user["id"], adder_id)
                                        or not self.privacy_allows(user, adder_id, "groups")):

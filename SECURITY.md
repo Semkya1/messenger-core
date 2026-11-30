@@ -47,7 +47,8 @@ own random key. To rule out interception, compare the 256-bit key shown in the c
   runs on the same page and could read them. Install only plugins you have reviewed.
 - There is no password recovery by e-mail or SMS; the administrator resets passwords with `manage.py`.
 - Nothing prevents screenshots, or the other person keeping a copy.
-- Rate limits live in memory and reset when the server restarts. Volumetric DDoS must be stopped in front of the server.
+- A large distributed attack can still make the site unavailable; behind Caddy (`docker compose`) slow connections
+  never reach the application. Rate limits live in memory and reset when the server restarts. Volumetric DDoS must be stopped in front of the server.
 
 ## Checklist for administrators
 

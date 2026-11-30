@@ -285,5 +285,6 @@
   "err.secret_unsupported": "Недоступно в секретных чатах",
   "err.secret_state": "Секретный чат не готов или уже закрыт",
   "err.cannot_forward": "Это сообщение нельзя переслать",
-  "err.cannot_delete_service": "Уведомления безопасности удалять нельзя"
+  "err.cannot_delete_service": "Уведомления безопасности удалять нельзя",
+  "err.name_reserved": "Это имя зарезервировано"
 }

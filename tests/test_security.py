@@ -93,7 +93,7 @@ class Base(unittest.TestCase):
         return d
 
     def private(self, a, b):
-        return a.call("POST", "/api/chats", {"type": "private", "user_id": b.id})["id"]
+        return a.call("POST", "/api/chats", {"type": "private", "user_id": b.id, "username": b.name})["id"]
 
     def say(self, c, chat, text="hi", **kw):
         return c.call("POST", f"/api/chats/{chat}/messages", {"text": text, **kw})
@@ -397,6 +397,7 @@ class Access(Base):
 
     def test_removed_member_loses_everything(self):
         a, b = self.user(), self.user()
+        self.private(a, b)
         g = a.call("POST", "/api/chats", {"type": "group", "title": "g", "member_ids": [b.id]})["id"]
         m = self.say(b, g, "mine")["id"]
         f = a.upload(PNG)
@@ -420,6 +421,7 @@ class Access(Base):
 
     def test_group_owner_rights(self):
         a, b, c = self.user(), self.user(), self.user()
+        self.private(a, b), self.private(a, c)
         g = a.call("POST", "/api/chats", {"type": "group", "title": "g", "member_ids": [b.id, c.id]})["id"]
         for method, path, body in (("PATCH", f"/api/chats/{g}", {"title": "x"}), ("DELETE", f"/api/chats/{g}", None),
                                    ("DELETE", f"/api/chats/{g}/members/{c.id}", None),
@@ -686,14 +688,14 @@ class Protocol(Base):
         return out.split(b"\r\n")[0]
 
     def test_request_smuggling_shapes(self):
-        base = b"POST /api/login HTTP/1.1\r\nHost: x\r\nX-Requested-With: messenger\r\n"
+        base = b"POST /api/login HTTP/1.1\r\nHost: localhost\r\nX-Requested-With: messenger\r\n"
         self.assertIn(b"411", self.raw_socket(base + b"Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n"))
         self.assertIn(b"400", self.raw_socket(base + b"Content-Length: 2\r\nContent-Length: 3\r\n\r\n{}"))
         self.assertIn(b"400", self.raw_socket(base + b"Content-Length: -1\r\n\r\n"))
         self.assertIn(b"413", self.raw_socket(base + b"Content-Length: 99999999999\r\n\r\n"))
 
     def test_upload_needs_login_before_body(self):
-        line = self.raw_socket(b"POST /api/upload HTTP/1.1\r\nHost: x\r\nX-Requested-With: messenger\r\nContent-Length: 20000000\r\n\r\n")
+        line = self.raw_socket(b"POST /api/upload HTTP/1.1\r\nHost: localhost\r\nX-Requested-With: messenger\r\nContent-Length: 20000000\r\n\r\n")
         self.assertIn(b"401", line)      # тело ещё не отправлено, а отказ уже пришёл
 
     def test_quota(self):
@@ -710,6 +712,177 @@ class Protocol(Base):
         f = a.upload(PNG)
         self.app.collect_files(older_than=-1)
         self.assertEqual(a.raw("GET", f["url"])[0].status, 404)
+
+
+class FoundByAttack(Base):
+    """Дыры, найденные при попытке взлома. Каждая атака когда-то удалась."""
+
+    def test_ids_cannot_be_walked(self):
+        a, b = self.user(), self.user()
+        for body in ({"type": "private", "user_id": b.id}, {"type": "private", "user_id": b.id, "username": "guess"},
+                     {"type": "group", "title": "g", "member_ids": [b.id]}):
+            self.assertEqual(self.status(a, "POST", "/api/chats", body), 404, body)
+        g = a.call("POST", "/api/chats", {"type": "group", "title": "g", "member_ids": []})["id"]
+        self.assertEqual(self.status(a, "POST", f"/api/chats/{g}/members", {"user_id": b.id}), 404)
+        self.private(a, b)
+
+    def test_one_message_cannot_hang_server(self):
+        a = self.user()
+        saved = a.call("POST", "/api/chats", {"type": "saved"})["id"]
+        t0 = time.time()
+        self.say(a, saved, ("http://" + "a" * 1300) * 3)
+        self.assertLess(time.time() - t0, 2)
+        self.assertEqual(self.status(a, "POST", f"/api/chats/{saved}/messages", {"text": "http://a " * 4}), 400)
+
+    def test_ban_from_outside_cuts_open_stream(self):
+        a, b = self.user(), self.user()
+        chat = self.private(a, b)
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=20)
+        c.request("GET", "/api/events", headers={"Cookie": a.cookie})
+        r = c.getresponse()
+        self.app.db.execute("UPDATE users SET banned = 1 WHERE id = ?", (a.id,))      # как manage.py: мимо хаба
+        self.say(b, chat, "not-for-banned")
+        self.assertNotIn(b"not-for-banned", r.read())
+        c.close()
+
+    def test_idle_stream_obeys_auto_lock(self):
+        a, b = self.user(), self.user()
+        chat = self.private(a, b)
+        a.call("POST", "/api/passcode", {"password": PASSWORD, "passcode": "4321", "auto_lock": 60})
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=20)
+        c.request("GET", "/api/events", headers={"Cookie": a.cookie})
+        r = c.getresponse()
+        self.app.db.execute("UPDATE auth_sessions SET last_active = 1 WHERE user_id = ?", (a.id,))
+        self.say(b, chat, "not-for-locked")
+        self.assertNotIn(b"not-for-locked", r.read())
+        c.close()
+
+    def test_blocked_cannot_react(self):
+        a, b = self.user(), self.user()
+        m = self.say(a, self.private(a, b))["id"]
+        a.call("POST", f"/api/blocks/{b.id}")
+        self.assertEqual(self.status(b, "POST", "/api/plugins/reactions/toggle", {"message_id": m, "emoji": "🔥"}), 403)
+
+    def test_floods_are_limited(self):
+        a, b = self.user(), self.user()
+        chat = self.private(a, b)
+        m = self.say(a, chat)["id"]
+        for path, method, body, n in (("/api/me", "PATCH", {"bio": "x"}, 35), ("/api/me/privacy", "POST", {"key": "photo", "value": "everyone"}, 35),
+                                      ("/api/plugins/reactions/toggle", "POST", {"message_id": m, "emoji": "🔥"}, 65),
+                                      (f"/api/blocks/{b.id}", "DELETE", None, 65)):
+            self.assertIn(429, [self.status(a, method, path, body) for _ in range(n)], path)
+        sent = []
+        real, self.app.hub.send_many = self.app.hub.send_many, lambda *x: sent.append(x)
+        try:
+            for _ in range(120):
+                a.call("POST", f"/api/chats/{chat}/typing", {})
+        finally:
+            self.app.hub.send_many = real
+        self.assertEqual(len(sent), 90)
+
+    def test_login_alert_contains_no_attacker_text(self):
+        a = self.user()
+        c = Client(self.port)
+        c.call("POST", "/api/login", {"username": a.name, "password": PASSWORD}, User_Agent="Call https://evil.example Chrome")
+        chat = next(x for x in a.call("GET", "/api/chats") if x["peer"] and x["peer"]["username"] == "messenger_service")
+        self.assertNotIn("evil", json.dumps(chat["last_message"]))
+        self.assertEqual(chat["last_message"]["meta"]["params"]["device"], "Chrome")
+
+    def test_cannot_pose_as_service(self):
+        a = self.user()
+        for name in ("Messenger", "MESSENGER", "M e s s e n g e r", "Mеssеngеr", "Mess3nger", "Мессенджер", "Support",
+                     "Поддержка", "Ａdmin", "Mes\u200bsenger"):
+            self.assertEqual(self.status(a, "PATCH", "/api/me", {"display_name": name}), 400, name)
+        self.assertEqual(self.status(Client(self.port), "POST", "/api/register",
+                                     {"username": "posing1", "password": PASSWORD, "display_name": "Messenger"}), 400)
+        for name in ("Анна", "Messi", "Борис Админов"):
+            a.call("PATCH", "/api/me", {"display_name": name})
+
+    def test_owner_cannot_be_locked_out(self):
+        import core.http as h
+        a = self.user()
+        h.TRUST_PROXY = True
+        try:
+            self.app.db.execute("UPDATE security_events SET ip = '10.0.0.1' WHERE user_id = ?", (a.id,))
+            bad = [self.status(Client(self.port), "POST", "/api/login", {"username": a.name, "password": "bad"},
+                               X_Forwarded_For=f"10.9.{i}.1") for i in range(105)]
+            self.assertEqual(bad[-1], 429)
+            Client(self.port).call("POST", "/api/login", {"username": a.name, "password": PASSWORD}, X_Forwarded_For="10.0.0.1")
+        finally:
+            h.TRUST_PROXY = False
+
+    def test_dns_rebinding(self):
+        for host in ("evil.example", "evil.example:8000", "127.0.0.1.evil.example", "localhost.evil.example", ""):
+            r, _ = Client(self.port).raw("GET", "/api/session", headers={"Host": host})
+            self.assertEqual(r.status, 421, host)
+        for host in ("localhost", "127.0.0.1:8000", "[::1]:8000", "LOCALHOST:1"):
+            r, _ = Client(self.port).raw("GET", "/api/session", headers={"Host": host})
+            self.assertEqual(r.status, 200, host)
+
+    def test_parallel_uploads_are_bounded(self):
+        a = self.user()
+        socks = []
+        for _ in range(6):
+            s = socket.create_connection(("127.0.0.1", self.port), timeout=10)
+            s.sendall(b"POST /api/upload HTTP/1.0\r\nHost: localhost\r\nX-Requested-With: messenger\r\nCookie: "
+                      + a.cookie.encode() + b"\r\nContent-Length: 1000000\r\n\r\n")
+            socks.append(s)
+        time.sleep(1)
+        refused = 0
+        for s in socks:
+            s.settimeout(0.5)
+            try:
+                refused += b" 429 " in s.recv(100)
+            except TimeoutError:
+                pass
+            s.close()
+        self.assertEqual(refused, 4)
+        time.sleep(0.5)
+        a.upload(PNG)               # места освободились
+
+    def test_slow_headers_are_cut(self):
+        import core.http as h
+        old, h.HEADER_DEADLINE = h.HEADER_DEADLINE, 1
+        try:
+            s = socket.create_connection(("127.0.0.1", self.port), timeout=10)
+            s.sendall(b"GET / HTTP/1.1\r\nHost: local")
+            cut = False
+            for _ in range(8):
+                time.sleep(0.5)
+                try:
+                    s.sendall(b"x")          # капаем по байту, чтобы обычный тайм-аут не сработал
+                except OSError:
+                    cut = True
+                    break
+            s.settimeout(2)
+            try:
+                cut = cut or s.recv(100) == b""
+            except ConnectionError:
+                cut = True
+            self.assertTrue(cut)
+        finally:
+            h.HEADER_DEADLINE = old
+
+    def test_slow_connections_do_not_shut_out_visitors(self):
+        import core.http as h
+        old, h.MAX_CONNECTIONS = h.MAX_CONNECTIONS, 20
+        socks = []
+        try:
+            for _ in range(20):
+                s = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+                s.sendall(b"GET / HTTP/1.1\r\nX: ")
+                socks.append(s)
+            time.sleep(0.5)
+            for _ in range(5):
+                self.assertEqual(Client(self.port).raw("GET", "/api/session")[0].status, 200)
+        finally:
+            h.MAX_CONNECTIONS = old
+            for s in socks:
+                s.close()
+
+    def test_too_big_body_gets_an_answer(self):
+        r, data = Client(self.port).raw("POST", "/api/login", b"x" * 1_500_000, {"X-Requested-With": "messenger"})
+        self.assertEqual(r.status, 413)
 
 
 if __name__ == "__main__":

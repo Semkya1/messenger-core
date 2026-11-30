@@ -1,8 +1,10 @@
 """HTTP-сервер: cookie-сессии, защита от CSRF, заголовки безопасности, лимиты соединений, TLS, файлы и SSE."""
+import contextlib
 import json
 import os
 import queue
 import re
+import socket
 import sqlite3
 import ssl
 import threading
@@ -24,7 +26,9 @@ MAX_JSON = 1_000_000
 MAX_CONNECTIONS = 512
 MAX_CONNECTIONS_PER_IP = 64
 SOCKET_TIMEOUT = 30
-BODY_DEADLINE = 180
+HEADER_DEADLINE = 15       # на рукопожатие и заголовки целиком, даже если байты капают по одному
+JSON_DEADLINE = 20
+UPLOAD_DEADLINE = 180
 
 TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{10,64}")
 INLINE_MIME = re.compile(r"(image/(png|jpeg|gif|webp)|audio/[\w.+-]+|video/(mp4|webm|ogg|quicktime))")
@@ -167,7 +171,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json(e.status, {"error": e.message, **e.extra}, e.extra.get("retry_after"))
 
     # ------------------------------------------------------------ тело запроса
-    def read_raw(self, limit):
+    def read_raw(self, limit, seconds):
         if self.headers.get("Transfer-Encoding"):
             raise HttpError(411, "err.bad_request")
         lengths = self.headers.get_all("Content-Length") or ["0"]
@@ -175,8 +179,17 @@ class Handler(BaseHTTPRequestHandler):
             raise HttpError(400, "err.bad_request")
         length = int(lengths[0])
         if length > limit:
+            self.connection.settimeout(1)
+            end, left = time.monotonic() + 3, min(length, 2_000_000)
+            try:
+                while left > 0 and time.monotonic() < end:     # дочитать немного, чтобы клиент увидел ответ
+                    chunk = self.rfile.read1(65536)
+                    left = left - len(chunk) if chunk else 0
+            except OSError:
+                pass
+            self.connection.settimeout(SOCKET_TIMEOUT)
             raise HttpError(413, "err.file_too_big", mb=max(1, limit // 1024 // 1024))
-        chunks, left, deadline = [], length, time.monotonic() + BODY_DEADLINE
+        chunks, left, deadline = [], length, time.monotonic() + seconds
         while left:
             chunk = self.rfile.read1(min(left, 65536))
             if not chunk or time.monotonic() > deadline:
@@ -186,7 +199,7 @@ class Handler(BaseHTTPRequestHandler):
         return b"".join(chunks)
 
     def read_json(self):
-        data = self.read_raw(MAX_JSON)
+        data = self.read_raw(MAX_JSON, JSON_DEADLINE)
         if not data:
             return {}
         try:
@@ -208,6 +221,7 @@ class Handler(BaseHTTPRequestHandler):
             raise HttpError(403, "err.cross_site")
 
     def dispatch(self, method):
+        self.server.headers_done(self.connection)
         self.app.current_session = None
         i18n.set_lang(i18n.pick(self.headers.get("X-Lang") or self.headers.get("Accept-Language")))
         try:
@@ -215,7 +229,8 @@ class Handler(BaseHTTPRequestHandler):
             path = url.path
             query = {k: v[0] for k, v in parse_qs(url.query, max_num_fields=20).items()}
             host = (self.headers.get("Host") or "").lower()
-            if ALLOWED_HOSTS and host not in ALLOWED_HOSTS and host.rsplit(":", 1)[0] not in ALLOWED_HOSTS:
+            allowed = self.server.allowed_hosts       # чужое имя в Host — подмена DNS или ошибка настройки
+            if allowed and host not in allowed and re.sub(r":[0-9]+$", "", host) not in allowed:
                 raise HttpError(421, "err.not_found")
             if path.startswith(("/api/", "/files/")):
                 self.app.limit(f"ip:{security.ip_bucket(self.client_ip)}", 1500, 60)
@@ -261,9 +276,16 @@ class Handler(BaseHTTPRequestHandler):
                 self.require(user, session, locked_ok)
             elif session and session["locked"] and not locked_ok:
                 raise HttpError(423, "err.locked")
-            body, data = ({}, self.read_raw(MAX_UPLOAD)) if raw else (self.read_json(), None)
-            req = Request(self, method, path, query, body, data, user, session, match.groupdict())
-            result = fn(req, **match.groupdict())
+            if raw:
+                uid = user["id"] if user else 0
+                self.app.limit(f"upload:{uid}", 60, 600)       # до чтения тела
+                slot = self.app.upload_slot(uid)
+            else:
+                slot = contextlib.nullcontext()
+            with slot:
+                body, data = ({}, self.read_raw(MAX_UPLOAD, UPLOAD_DEADLINE)) if raw else (self.read_json(), None)
+                req = Request(self, method, path, query, body, data, user, session, match.groupdict())
+                result = fn(req, **match.groupdict())
             status, answer = result if isinstance(result, tuple) else (200, result)
             return self.send_json(status, answer)
         raise HttpError(404, "err.not_found")
@@ -352,13 +374,20 @@ class Handler(BaseHTTPRequestHandler):
                 left -= len(chunk)
 
     # ------------------------------------------------------------ события
+    def stream_alive(self, user_id, session_id):
+        s = self.app.db.one(
+            """SELECT s.* FROM auth_sessions s JOIN users u ON u.id = s.user_id
+               WHERE s.id = ? AND u.id = ? AND s.locked = 0 AND u.banned = 0 AND u.deleted = 0""", (session_id, user_id))
+        return bool(s) and not (s["auto_lock"] and s["passcode_hash"]
+                                and time.time() - s["last_active"] > s["auto_lock"] + 60)
+
     def sse(self, user, session):
         q, became_online = self.app.hub.subscribe(user["id"], session["id"])
         if q is None:
             raise HttpError(429, "err.flood", seconds=30)
         try:
             # сессию могли завершить между проверкой и подпиской
-            if not self.app.db.one("SELECT 1 AS x FROM auth_sessions WHERE id = ? AND locked = 0", (session["id"],)):
+            if not self.stream_alive(user["id"], session["id"]):
                 raise HttpError(401, "err.auth_required")
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -372,10 +401,13 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     item = q.get(timeout=15)
                 except queue.Empty:
+                    item = None
+                # сессию могли завершить, запереть или заблокировать в обход этого процесса (manage.py)
+                if item == CLOSE or not self.stream_alive(user["id"], session["id"]):
+                    return
+                if item is None:
                     self.wfile.write(b": ping\n\n")
                     continue
-                if item == CLOSE:
-                    return
                 payload = json.dumps({"event": item[0], "data": item[1]}, ensure_ascii=False)
                 self.wfile.write(f"data: {payload}\n\n".encode("utf-8", "replace"))
         finally:
@@ -388,8 +420,11 @@ class Server(ThreadingHTTPServer):
     request_queue_size = 128
     allow_reuse_address = os.name != "nt"      # в Windows этот флаг позволил бы двум программам занять один порт
 
-    def __init__(self, address, handler, tls=None):
+    def __init__(self, address, handler, tls=None, allowed_hosts=frozenset()):
         self.tls = tls
+        self.allowed_hosts = allowed_hosts
+        self._waiting = {}          # соединения, которые ещё не прислали заголовки: сокет -> срок
+        self._waiting_lock = threading.Lock()
         self._conn_lock = threading.Lock()
         self._conns = {}
         super().__init__(address, handler)
@@ -397,8 +432,9 @@ class Server(ThreadingHTTPServer):
     def process_request(self, request, client_address):
         ip = security.ip_bucket(client_address[0])
         with self._conn_lock:
-            busy = sum(self._conns.values()) >= MAX_CONNECTIONS or (
-                not TRUST_PROXY and self._conns.get(ip, 0) >= MAX_CONNECTIONS_PER_IP)
+            busy = not TRUST_PROXY and self._conns.get(ip, 0) >= MAX_CONNECTIONS_PER_IP
+            if not busy and sum(self._conns.values()) >= MAX_CONNECTIONS:
+                busy = not self._evict_waiting()      # освобождаем место за счёт того, кто тянет время
             if not busy:
                 self._conns[ip] = self._conns.get(ip, 0) + 1
         if busy:
@@ -423,10 +459,51 @@ class Server(ThreadingHTTPServer):
 
     def finish_request(self, request, client_address):
         if not self.tls:
-            return super().finish_request(request, client_address)
+            return self._serve(request, client_address)
         request.settimeout(10)           # рукопожатие в потоке соединения, чтобы никто не остановил приём остальных
-        with self.tls.wrap_socket(request, server_side=True) as secure:
-            super().finish_request(secure, client_address)
+        with self.tls.wrap_socket(request, server_side=True, do_handshake_on_connect=False) as secure:
+            self._serve(secure, client_address, handshake=True)
+
+    def _serve(self, sock, client_address, handshake=False):
+        with self._waiting_lock:
+            self._waiting[sock] = time.monotonic() + HEADER_DEADLINE
+        try:
+            if handshake:
+                sock.do_handshake()
+            super().finish_request(sock, client_address)
+        finally:
+            self.headers_done(sock)
+
+    def _evict_waiting(self):
+        """Разорвать самое старое соединение без заголовков. Обычный браузер присылает их сразу."""
+        with self._waiting_lock:
+            if not self._waiting:
+                return False
+            sock = min(self._waiting, key=self._waiting.get)
+            del self._waiting[sock]
+        self._cut(sock)
+        return True
+
+    @staticmethod
+    def _cut(sock):
+        try:
+            socket.socket.shutdown(sock, socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def headers_done(self, sock):
+        with self._waiting_lock:
+            self._waiting.pop(sock, None)
+
+    def service_actions(self):
+        """Вызывается из serve_forever дважды в секунду: рвём соединения, которые тянут время."""
+        now = time.monotonic()
+        with self._waiting_lock:
+            late = [s for s, end in self._waiting.items() if end < now]
+            for s in late:
+                del self._waiting[s]
+        for s in late:
+            self._cut(s)
 
     def handle_error(self, request, client_address):
         pass                             # обрывы и неудачные рукопожатия — обычное дело
@@ -454,6 +531,9 @@ def create_server(host, port, data_dir, tls_cert=None, tls_key=None):
         tls.minimum_version = ssl.TLSVersion.TLSv1_2
         tls.load_cert_chain(tls_cert, tls_key)
     handler = type("BoundHandler", (Handler,), {"app": app})
-    server = Server((host, port), handler, tls)
+    allowed = ALLOWED_HOSTS
+    if not allowed and not TRUST_PROXY and host in ("127.0.0.1", "localhost", "::1"):
+        allowed = {"localhost", "127.0.0.1", "[::1]"}
+    server = Server((host, port), handler, tls, frozenset(allowed))
     app.start_janitor()
     return app, server

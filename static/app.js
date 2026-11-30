@@ -579,7 +579,7 @@
       const users = await api('GET', '/api/users?q=' + encodeURIComponent(q));
       const box = $('search-results');
       box.replaceChildren(...(users.length ? users.map((u) =>
-        el('div', { class: 'item', onclick: () => startPrivate(u.id) },
+        el('div', { class: 'item', onclick: () => startPrivate(u.id, u.username).catch((e) => toast(e.message)) },
           userAvatar(u),
           el('div', { class: 'item-body' },
             el('div', { class: 'item-title' }, (u.is_bot ? '🤖 ' : '') + u.display_name),
@@ -589,8 +589,8 @@
     }, 250);
   };
 
-  async function startPrivate(userId) {
-    const chat = await api('POST', '/api/chats', { type: 'private', user_id: userId });
+  async function startPrivate(userId, username) {
+    const chat = await api('POST', '/api/chats', { type: 'private', user_id: userId, username });
     $('search').value = '';
     $('search-results').classList.add('hidden');
     closeModal();
@@ -1002,7 +1002,7 @@
       el('div', { class: 'profile-row' }, el('span', {}, '@' + u.username), el('span', { class: 'muted' }, t('profile.username_label'))),
       u.bio ? el('div', { class: 'profile-row' }, el('span', {}, u.bio), el('span', { class: 'muted' }, t('profile.bio'))) : null,
       el('div', { class: 'column' },
-        u.is_deleted ? null : el('button', { onclick: () => startPrivate(u.id).catch((e) => toast(e.message)) }, t('profile.send_message')),
+        u.is_deleted ? null : el('button', { onclick: () => startPrivate(u.id, u.username).catch((e) => toast(e.message)) }, t('profile.send_message')),
         u.is_deleted || u.is_bot || u.blocked ? null : el('button', { class: 'secondary', onclick: () => startSecret(u.id) }, '🔒 ' + t('secret.start')),
         u.is_deleted || u.username === 'messenger_service' ? null : el('button', { class: 'secondary', onclick: async () => {
           if (!u.blocked && !confirm(t('block.confirm', { name: userName(u) }))) return;

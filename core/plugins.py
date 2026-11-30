@@ -135,6 +135,14 @@ class PluginAPI:
                 return user
         raise RuntimeError(f"имя бота {username} занято")
 
+    def check_can_write(self, user_id, chat_id):
+        """Бросит ошибку, если пользователь не может писать в чат (не участник, заблокирован, секретный чат)."""
+        self.app.require_can_write(self.app.require_member(chat_id, user_id), user_id)
+
+    def limit(self, key, limit, window):
+        """Не больше limit раз за window секунд, иначе ошибка 429: api.limit(f"react:{req.user['id']}", 60, 60)."""
+        self.app.limit(f"plugin:{self.name}:{key}", limit, window)
+
     def get_user(self, user_id):
         return self.app.get_user(user_id)
 

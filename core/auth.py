@@ -67,6 +67,12 @@ def register(app):
         if db.one("SELECT 1 AS x FROM users WHERE username = ? AND id != ?", (username, own_id)):
             raise HttpError(409, "err.username_taken")
 
+    def check_display_name(name):
+        if not name:
+            raise HttpError(400, "err.name_empty")
+        if security.is_official_name(name):
+            raise HttpError(400, "err.name_reserved")
+
     # ------------------------------------------------------------ вход
     @r("GET", "/api/session", auth=False, locked_ok=True)
     def session(req):
@@ -88,6 +94,7 @@ def register(app):
             raise HttpError(400, problem)
         app.limit(f"register:{req.ip_key}", REGISTER_PER_HOUR, 3600)
         name = security.clean_name(text(req, "display_name"), 64) or username
+        check_display_name(name)
         try:
             user = app.create_user(username, password, name)
         except sqlite3.IntegrityError:
@@ -105,8 +112,11 @@ def register(app):
         pair = f"login:{req.ip_key}:{username}"
         app.limit(f"login-ip:{req.ip_key}", 40, 900)
         app.limit(pair, 8, 900)
-        app.limit(f"login-user:{username}", 100, 3600)
         user = db.one("SELECT * FROM users WHERE username = ? AND is_bot = 0 AND deleted = 0", (username,))
+        # с адреса, откуда владелец уже входил, общий лимит не действует: иначе чужим перебором его можно не пускать
+        if not (user and db.one("SELECT 1 AS x FROM security_events WHERE user_id = ? AND ip = ? "
+                                "AND event IN ('login', 'register')", (user["id"], req.ip))):
+            app.limit(f"login-user:{username}", 100, 3600)
         ok = security.verify_password(text(req, "password"), user["password_hash"] if user else security.DUMMY_HASH)
         if not user or not ok:
             if user:
@@ -128,7 +138,7 @@ def register(app):
                        (security.hash_password(text(req, "password")), user["id"]))
         open_session(user["id"], req)
         log(user["id"], "login", req)
-        app.service_notify(user["id"], "svc.new_login", device=req.agent or "?", ip=req.ip)
+        app.service_notify(user["id"], "svc.new_login", device=security.device_name(req.agent), ip=req.ip)
         return {"user": app.user_public(user, user["id"])}
 
     @r("POST", "/api/logout", locked_ok=True)
@@ -147,11 +157,11 @@ def register(app):
 
     @r("PATCH", "/api/me")
     def update_me(req):
+        app.limit(f"profile:{req.user['id']}", 30, 600)      # каждое изменение рассылается всем знакомым
         b, sets = req.body, {}
         if "display_name" in b:
             sets["display_name"] = security.clean_name(b["display_name"], 64)
-            if not sets["display_name"]:
-                raise HttpError(400, "err.name_empty")
+            check_display_name(sets["display_name"])
         if "bio" in b:
             sets["bio"] = security.clean_text(b["bio"])[:200]
         if "username" in b and str(b["username"]).strip() != req.user["username"]:
@@ -205,6 +215,7 @@ def register(app):
     # ------------------------------------------------------------ приватность и блокировки
     @r("POST", "/api/me/privacy")
     def set_privacy(req):
+        app.limit(f"profile:{req.user['id']}", 30, 600)
         key, value = text(req, "key"), text(req, "value")
         if key not in PRIVACY or value not in PRIVACY[key][0]:
             raise HttpError(400, "err.bad_request")
@@ -221,6 +232,7 @@ def register(app):
     @r("POST", "/api/blocks/{user_id}")
     def block(req, user_id):
         uid, other = req.user["id"], app.get_user(int(user_id))
+        app.limit(f"block:{uid}", 60, 600)
         if not app.can_see_user(uid, other) or other["id"] in (uid, app.service_bot["id"]):
             raise HttpError(404, "err.user_not_found")
         db.execute("INSERT OR IGNORE INTO blocks (user_id, blocked_id) VALUES (?, ?)", (uid, other["id"]))
@@ -232,6 +244,7 @@ def register(app):
 
     @r("DELETE", "/api/blocks/{user_id}")
     def unblock(req, user_id):
+        app.limit(f"block:{req.user['id']}", 60, 600)
         db.execute("DELETE FROM blocks WHERE user_id = ? AND blocked_id = ?", (req.user["id"], int(user_id)))
         app.broadcast_profile(req.user["id"])
         return {"ok": True}
